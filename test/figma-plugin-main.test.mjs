@@ -1,0 +1,256 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+
+const testDir = dirname(fileURLToPath(import.meta.url));
+const mainBundlePath = join(testDir, "..", "packages", "figma-plugin", "dist", "main.js");
+const mainBundleSource = await readFile(mainBundlePath, "utf8");
+
+function createPluginHarness(overrides = {}) {
+  const mixedSymbol = Symbol("figma.mixed");
+  const postedMessages = [];
+  const showUICalls = [];
+
+  const figma = {
+    mixed: mixedSymbol,
+    fileKey: "test-file-key",
+    root: { name: "Design System" },
+    currentPage: {
+      id: "0:1",
+      name: "Components",
+      selection: []
+    },
+    showUI(html, options) {
+      showUICalls.push({ html, options: structuredClone(options) });
+    },
+    base64Encode(bytes) {
+      return Buffer.from(bytes).toString("base64");
+    },
+    ui: {
+      onmessage: undefined,
+      postMessage(message) {
+        postedMessages.push(structuredClone(message));
+      }
+    },
+    ...overrides
+  };
+
+  const context = vm.createContext({
+    figma,
+    __html__: "<html><body>Mock UI</body></html>",
+    btoa: globalThis.btoa,
+    Uint8Array
+  });
+
+  vm.runInContext(mainBundleSource, context, { filename: "figma-plugin/dist/main.js" });
+
+  async function sendCommand(command, payload, requestId = "req-1") {
+    const startIndex = postedMessages.length;
+    await figma.ui.onmessage({
+      type: "mcp-command",
+      requestId,
+      command,
+      payload
+    });
+    return postedMessages[startIndex];
+  }
+
+  return { figma, mixedSymbol, postedMessages, showUICalls, sendCommand };
+}
+
+describe("Figma plugin main bundle behavior", () => {
+  it("opens the plugin UI on startup and ignores non-command messages", async () => {
+    const { figma, postedMessages, showUICalls } = createPluginHarness();
+
+    assert.equal(showUICalls.length, 1);
+    assert.equal(showUICalls[0].html, "<html><body>Mock UI</body></html>");
+    assert.deepEqual(showUICalls[0].options, { width: 320, height: 140, themeColors: true });
+    assert.equal(typeof figma.ui.onmessage, "function");
+
+    await figma.ui.onmessage({ type: "other-event", requestId: "ignored" });
+    assert.equal(postedMessages.length, 0);
+  });
+
+  it("returns file and current page metadata for fileInfo", async () => {
+    const { sendCommand } = createPluginHarness({
+      fileKey: "abc123",
+      root: { name: "Mobile App" },
+      currentPage: {
+        id: "1:2",
+        name: "Checkout",
+        selection: [{ id: "10:1", name: "Card", type: "FRAME" }]
+      }
+    });
+
+    const response = await sendCommand("fileInfo", undefined, "req-file-info");
+    assert.deepEqual(response, {
+      type: "mcp-result",
+      requestId: "req-file-info",
+      payload: {
+        fileKey: "abc123",
+        rootName: "Mobile App",
+        currentPage: {
+          id: "1:2",
+          name: "Checkout",
+          selectionCount: 1
+        }
+      }
+    });
+  });
+
+  it("serializes selected nodes, paints, rounding, and traversal depth for getSelection", async () => {
+    const mixed = Symbol("mixed");
+    const grandchild = {
+      id: "3:1",
+      name: "Label",
+      type: "TEXT",
+      visible: true,
+      locked: false,
+      x: 1.234,
+      y: 2.678,
+      width: 40.555,
+      height: 16.004
+    };
+    const child = {
+      id: "2:1",
+      name: "Inner",
+      type: "FRAME",
+      visible: true,
+      locked: true,
+      fills: mixed,
+      children: [grandchild]
+    };
+    const rootNode = {
+      id: "1:1",
+      name: "Button",
+      type: "FRAME",
+      visible: true,
+      locked: false,
+      x: 10.126,
+      y: 20.994,
+      width: 120.5,
+      height: 44.123,
+      fills: [
+        { type: "SOLID", visible: true, opacity: 1, color: { r: 1, g: 0.5, b: 0 } },
+        { type: "GRADIENT_LINEAR", visible: false, opacity: 0.5 }
+      ],
+      strokes: [{ type: "SOLID", visible: true, opacity: 0.8, color: { r: 0, g: 0, b: 1 } }],
+      effects: [{ type: "DROP_SHADOW", visible: true }],
+      layoutMode: "HORIZONTAL",
+      primaryAxisSizingMode: "AUTO",
+      counterAxisSizingMode: "FIXED",
+      children: [child]
+    };
+
+    const { sendCommand } = createPluginHarness({
+      mixed,
+      currentPage: {
+        id: "0:1",
+        name: "Page 1",
+        selection: [rootNode]
+      }
+    });
+
+    const depthZero = await sendCommand("getSelection", { depth: 0 }, "req-d0");
+    assert.equal(depthZero.type, "mcp-result");
+    const serializedD0 = depthZero.payload.selection[0];
+    assert.equal(serializedD0.x, 10.13);
+    assert.equal(serializedD0.y, 20.99);
+    assert.equal(serializedD0.width, 120.5);
+    assert.equal(serializedD0.height, 44.12);
+    assert.deepEqual(serializedD0.fills, [
+      { type: "SOLID", visible: true, opacity: 1, color: { r: 255, g: 127.5, b: 0 } },
+      { type: "GRADIENT_LINEAR", visible: false, opacity: 0.5 }
+    ]);
+    assert.deepEqual(serializedD0.strokes, [
+      { type: "SOLID", visible: true, opacity: 0.8, color: { r: 0, g: 0, b: 255 } }
+    ]);
+    assert.equal(serializedD0.layoutMode, "HORIZONTAL");
+    assert.equal(serializedD0.children, undefined);
+
+    const depthOne = await sendCommand("getSelection", { depth: 1 }, "req-d1");
+    assert.equal(depthOne.payload.selection[0].children.length, 1);
+    assert.equal(depthOne.payload.selection[0].children[0].fills, "mixed");
+    assert.equal(depthOne.payload.selection[0].children[0].children, undefined);
+
+    // Non-numeric depth falls back to default depth 2
+    const defaultDepth = await sendCommand("getSelection", { depth: "invalid" }, "req-d-default");
+    assert.equal(defaultDepth.payload.selection[0].children[0].children.length, 1);
+    assert.equal(defaultDepth.payload.selection[0].children[0].children[0].id, "3:1");
+    assert.equal(defaultDepth.payload.selection[0].children[0].children[0].x, 1.23);
+  });
+
+  it("exports SVG and PNG selections as base64 and validates selection/format errors", async () => {
+    const emptyHarness = createPluginHarness();
+    const emptyRes = await emptyHarness.sendCommand("exportSelection", {}, "req-empty");
+    assert.equal(emptyRes.type, "mcp-error");
+    assert.match(emptyRes.error, /Select at least one node/);
+
+    const exportCalls = [];
+    const svgBytes = new TextEncoder().encode("<svg></svg>");
+    const pngBytes = new Uint8Array([137, 80, 78, 71]);
+    const harness = createPluginHarness({
+      currentPage: {
+        id: "0:1",
+        name: "Page 1",
+        selection: [
+          {
+            id: "5:1",
+            name: "Icon",
+            type: "VECTOR",
+            async exportAsync(settings) {
+              exportCalls.push(structuredClone(settings));
+              return settings.format === "SVG" ? svgBytes : pngBytes;
+            }
+          }
+        ]
+      }
+    });
+
+    const svgRes = await harness.sendCommand("exportSelection", undefined, "req-svg");
+    assert.equal(svgRes.type, "mcp-result");
+    assert.deepEqual(exportCalls[0], { format: "SVG" });
+    assert.deepEqual(svgRes.payload.exports, [
+      {
+        id: "5:1",
+        name: "Icon",
+        format: "SVG",
+        mimeType: "image/svg+xml",
+        base64: Buffer.from(svgBytes).toString("base64")
+      }
+    ]);
+
+    const pngRes = await harness.sendCommand("exportSelection", { format: "png", scale: 2 }, "req-png");
+    assert.equal(pngRes.type, "mcp-result");
+    assert.deepEqual(exportCalls[1], {
+      format: "PNG",
+      constraint: { type: "SCALE", value: 2 }
+    });
+    assert.deepEqual(pngRes.payload.exports, [
+      {
+        id: "5:1",
+        name: "Icon",
+        format: "PNG",
+        mimeType: "image/png",
+        base64: Buffer.from(pngBytes).toString("base64")
+      }
+    ]);
+
+    const invalidFormatRes = await harness.sendCommand("exportSelection", { format: "GIF" }, "req-bad-format");
+    assert.equal(invalidFormatRes.type, "mcp-error");
+    assert.match(invalidFormatRes.error, /SVG or PNG/);
+  });
+
+  it("returns mcp-error for unknown commands", async () => {
+    const { sendCommand } = createPluginHarness();
+    const response = await sendCommand("nonExistentCommand", {}, "req-unknown");
+    assert.deepEqual(response, {
+      type: "mcp-error",
+      requestId: "req-unknown",
+      error: "Unknown command: nonExistentCommand"
+    });
+  });
+});
