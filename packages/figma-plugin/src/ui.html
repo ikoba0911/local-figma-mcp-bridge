@@ -7,8 +7,8 @@
       body {
         margin: 0;
         font: 12px/1.45 Inter, sans-serif;
-        color: #1f2328;
-        background: #ffffff;
+        color: var(--figma-color-text, #1f2328);
+        background: var(--figma-color-bg, #ffffff);
       }
 
       main {
@@ -27,27 +27,50 @@
         width: 8px;
         height: 8px;
         border-radius: 999px;
-        background: #d1242f;
+        background: var(--figma-color-bg-danger, #d1242f);
       }
 
       .dot.connected {
-        background: #1a7f37;
+        background: var(--figma-color-bg-success, #1a7f37);
+      }
+
+      .dot.reconnecting {
+        background: var(--figma-color-bg-warning, #bf8700);
+      }
+
+      #hint {
+        color: var(--figma-color-text-secondary, #59636e);
       }
 
       code {
         padding: 2px 4px;
         border-radius: 4px;
-        background: #f6f8fa;
+        background: var(--figma-color-bg-secondary, #f6f8fa);
+        color: var(--figma-color-text, #1f2328);
       }
 
       button {
         width: fit-content;
-        border: 1px solid #d0d7de;
+        border: 1px solid var(--figma-color-border, #d0d7de);
         border-radius: 6px;
-        background: #f6f8fa;
-        color: #1f2328;
+        background: var(--figma-color-bg-secondary, #f6f8fa);
+        color: var(--figma-color-text, #1f2328);
         padding: 6px 10px;
         font: inherit;
+        cursor: pointer;
+      }
+
+      button:hover {
+        background: var(--figma-color-bg-hover, #eaeef2);
+      }
+
+      button:active {
+        background: var(--figma-color-bg-pressed, #dfe5eb);
+      }
+
+      button:focus-visible {
+        outline: 2px solid var(--figma-color-border-selected, #0969da);
+        outline-offset: 1px;
       }
     </style>
   </head>
