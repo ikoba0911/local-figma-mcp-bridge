@@ -5,12 +5,24 @@
   "description": "Unofficial local MCP bridge for reading the current Figma file through a Figma plugin.",
   "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ikoba0911/local-figma-mcp-bridge.git"
+  },
+  "homepage": "https://github.com/ikoba0911/local-figma-mcp-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/ikoba0911/local-figma-mcp-bridge/issues"
+  },
   "scripts": {
     "build": "npm run build -w packages/mcp-server && npm run build -w packages/figma-plugin",
     "dev:mcp": "npm run dev -w packages/mcp-server",
     "build:mcp": "npm run build -w packages/mcp-server",
     "build:figma": "npm run build -w packages/figma-plugin",
-    "typecheck": "npm run typecheck --workspaces --if-present"
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "node --test"
   },
   "workspaces": [
     "packages/*"
