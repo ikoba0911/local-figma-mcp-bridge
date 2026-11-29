@@ -61,7 +61,7 @@ Figma からローカル MCP サーバへ送信される可能性があるデー
 
 ## 前提条件
 
-- Node.js >= 20（npm を含む）
+- Node.js >= 22（npm を含む）
 - Figma Desktop（ローカル開発用 Plugin を manifest からインポートするために必要）
 
 ## セットアップ

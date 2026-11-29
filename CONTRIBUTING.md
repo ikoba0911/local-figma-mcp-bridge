@@ -4,7 +4,7 @@ Thanks for your interest in improving Local Figma MCP Bridge. See [README.md](RE
 
 ## Prerequisites
 
-- Node.js 20 or later
+- Node.js 22 or later
 
 ## Setup and checks
 
