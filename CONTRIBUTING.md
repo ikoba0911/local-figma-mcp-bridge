@@ -4,18 +4,20 @@ Thanks for your interest in improving Local Figma MCP Bridge. See [README.md](RE
 
 ## Prerequisites
 
-- Node.js 20 or later
+- Node.js 22 or later
 
 ## Setup and checks
 
 ```sh
 npm ci
+npm run format:check
+npm run lint
 npm run typecheck
 npm run build
 npm test
 ```
 
-Run all three checks before opening a pull request.
+Run all five checks before opening a pull request.
 
 ## Workflow
 

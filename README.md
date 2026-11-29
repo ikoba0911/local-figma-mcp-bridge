@@ -62,7 +62,7 @@ Before using this with non-public design files, make sure you have permission fr
 
 ## Prerequisites
 
-- Node.js >= 20 (with npm)
+- Node.js >= 22 (with npm)
 - Figma Desktop (required to import local development plugins from a manifest)
 
 ## Setup
@@ -102,9 +102,7 @@ Any MCP client that supports stdio servers can use this bridge. Add the built MC
   "mcpServers": {
     "local-figma": {
       "command": "node",
-      "args": [
-        "/absolute/path/to/packages/mcp-server/dist/index.js"
-      ],
+      "args": ["/absolute/path/to/packages/mcp-server/dist/index.js"],
       "env": {
         "FIGMA_BRIDGE_PORT": "8787"
       }
@@ -154,10 +152,7 @@ The plugin manifest uses:
 {
   "networkAccess": {
     "allowedDomains": ["none"],
-    "devAllowedDomains": [
-      "http://localhost:8787",
-      "ws://localhost:8787"
-    ]
+    "devAllowedDomains": ["http://localhost:8787", "ws://localhost:8787"]
   }
 }
 ```

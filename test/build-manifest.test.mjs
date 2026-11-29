@@ -36,12 +36,14 @@ describe("build artifacts and Figma plugin manifest invariants", () => {
     assert.ok(
       Array.isArray(manifest.networkAccess?.devAllowedDomains) &&
         manifest.networkAccess.devAllowedDomains.includes("ws://localhost:8787") &&
-        manifest.networkAccess.devAllowedDomains.includes("http://localhost:8787")
+        manifest.networkAccess.devAllowedDomains.includes("http://localhost:8787"),
     );
   });
 
   it("produces non-empty built Figma plugin main.js and inlined ui.html referenced by manifest", async () => {
-    const manifest = JSON.parse(await readFile(join(figmaPluginRoot, "dist", "manifest.json"), "utf8"));
+    const manifest = JSON.parse(
+      await readFile(join(figmaPluginRoot, "dist", "manifest.json"), "utf8"),
+    );
     const mainPath = join(figmaPluginRoot, "dist", manifest.main);
     const uiPath = join(figmaPluginRoot, "dist", manifest.ui);
 
@@ -51,7 +53,7 @@ describe("build artifacts and Figma plugin manifest invariants", () => {
     assert.ok(uiHtml.length > 0, "dist/ui.html must be non-empty");
     assert.ok(
       !uiHtml.includes('<script src="ui.js"></script>'),
-      "dist/ui.html must inline the bundled UI script instead of referencing external ui.js"
+      "dist/ui.html must inline the bundled UI script instead of referencing external ui.js",
     );
     assert.ok(uiHtml.includes("<script>") && uiHtml.includes("</script>"));
     assert.ok(uiHtml.includes('id="status"'));
@@ -63,13 +65,16 @@ describe("build artifacts and Figma plugin manifest invariants", () => {
   it("produces a valid built MCP server entrypoint", async () => {
     const serverEntry = join(mcpServerRoot, "dist", "index.js");
     const entryStat = await stat(serverEntry);
-    assert.ok(entryStat.isFile() && entryStat.size > 0, "packages/mcp-server/dist/index.js must exist");
+    assert.ok(
+      entryStat.isFile() && entryStat.size > 0,
+      "packages/mcp-server/dist/index.js must exist",
+    );
     await execFileAsync(process.execPath, ["--check", serverEntry]);
   });
 
   it("declares supported Node.js engine and repository metadata in root package.json", async () => {
     const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8"));
-    assert.equal(pkg.engines?.node, ">=20");
+    assert.equal(pkg.engines?.node, ">=22");
     assert.equal(typeof pkg.scripts?.test, "string");
     assert.ok(pkg.scripts.test.length > 0);
     assert.equal(typeof pkg.repository?.url, "string");

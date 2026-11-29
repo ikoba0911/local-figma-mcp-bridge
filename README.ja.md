@@ -62,7 +62,7 @@ Figma からローカル MCP サーバへ送信される可能性があるデー
 
 ## 前提条件
 
-- Node.js >= 20（npm を含む）
+- Node.js >= 22（npm を含む）
 - Figma Desktop（ローカル開発用 Plugin を manifest からインポートするために必要）
 
 ## セットアップ
@@ -102,9 +102,7 @@ stdio server をサポートする MCP client であれば、このブリッジ�
   "mcpServers": {
     "local-figma": {
       "command": "node",
-      "args": [
-        "/absolute/path/to/packages/mcp-server/dist/index.js"
-      ],
+      "args": ["/absolute/path/to/packages/mcp-server/dist/index.js"],
       "env": {
         "FIGMA_BRIDGE_PORT": "8787"
       }
@@ -154,10 +152,7 @@ Plugin manifest では次の設定を使っています。
 {
   "networkAccess": {
     "allowedDomains": ["none"],
-    "devAllowedDomains": [
-      "http://localhost:8787",
-      "ws://localhost:8787"
-    ]
+    "devAllowedDomains": ["http://localhost:8787", "ws://localhost:8787"]
   }
 }
 ```
