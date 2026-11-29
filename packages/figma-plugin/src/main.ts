@@ -5,6 +5,15 @@ interface CommandMessage {
   payload?: unknown;
 }
 
+interface LoadTokenMessage {
+  type: "load-bridge-token";
+}
+
+interface SaveTokenMessage {
+  type: "save-bridge-token";
+  token: string;
+}
+
 interface SerializedNode {
   id: string;
   name: string;
@@ -43,7 +52,9 @@ const SCALE_BOUNDS: NumberValidationOptions = {
   max: 4,
 };
 
-figma.showUI(__html__, { width: 320, height: 140, themeColors: true });
+const BRIDGE_TOKEN_STORAGE_KEY = "bridgeToken";
+
+figma.showUI(__html__, { width: 320, height: 220, themeColors: true });
 
 function isCommandMessage(message: unknown): message is CommandMessage {
   if (!message || typeof message !== "object") {
@@ -58,7 +69,80 @@ function isCommandMessage(message: unknown): message is CommandMessage {
   );
 }
 
+function isLoadTokenMessage(message: unknown): message is LoadTokenMessage {
+  return (
+    Boolean(message) &&
+    typeof message === "object" &&
+    (message as Partial<LoadTokenMessage>).type === "load-bridge-token"
+  );
+}
+
+function isSaveTokenMessage(message: unknown): message is SaveTokenMessage {
+  if (!message || typeof message !== "object") {
+    return false;
+  }
+
+  const candidate = message as Partial<SaveTokenMessage>;
+  return candidate.type === "save-bridge-token" && typeof candidate.token === "string";
+}
+
+async function loadBridgeToken(): Promise<string> {
+  if (typeof figma.clientStorage.getAsync !== "function") {
+    return "";
+  }
+
+  try {
+    const stored: unknown = await figma.clientStorage.getAsync(BRIDGE_TOKEN_STORAGE_KEY);
+    return typeof stored === "string" ? stored.trim() : "";
+  } catch (error) {
+    console.error(
+      "Failed to load bridge token:",
+      error instanceof Error ? error.message : String(error),
+    );
+    return "";
+  }
+}
+
+async function saveBridgeToken(rawToken: string): Promise<void> {
+  const token = rawToken.trim();
+  if (token.length === 0) {
+    if (typeof figma.clientStorage.deleteAsync === "function") {
+      await figma.clientStorage.deleteAsync(BRIDGE_TOKEN_STORAGE_KEY);
+      return;
+    }
+    if (typeof figma.clientStorage.setAsync === "function") {
+      await figma.clientStorage.setAsync(BRIDGE_TOKEN_STORAGE_KEY, "");
+    }
+    return;
+  }
+
+  if (typeof figma.clientStorage.setAsync === "function") {
+    await figma.clientStorage.setAsync(BRIDGE_TOKEN_STORAGE_KEY, token);
+  }
+}
+
 async function handleUiMessage(message: unknown): Promise<void> {
+  if (isLoadTokenMessage(message)) {
+    const token = await loadBridgeToken();
+    figma.ui.postMessage({
+      type: "bridge-token-loaded",
+      token,
+    });
+    return;
+  }
+
+  if (isSaveTokenMessage(message)) {
+    try {
+      await saveBridgeToken(message.token);
+    } catch (error) {
+      console.error(
+        "Failed to save bridge token:",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    return;
+  }
+
   if (!isCommandMessage(message)) {
     return;
   }

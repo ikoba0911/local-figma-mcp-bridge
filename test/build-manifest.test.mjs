@@ -59,6 +59,8 @@ describe("build artifacts and Figma plugin manifest invariants", () => {
     assert.ok(uiHtml.includes('id="status"'));
     assert.ok(uiHtml.includes('id="dot"'));
     assert.ok(uiHtml.includes('id="url"'));
+    assert.ok(uiHtml.includes('id="token"'));
+    assert.ok(uiHtml.includes('id="toggle-token"'));
     assert.ok(uiHtml.includes('id="reconnect"'));
   });
 

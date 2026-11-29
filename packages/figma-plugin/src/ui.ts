@@ -12,11 +12,19 @@ interface MainResponse {
   error?: string;
 }
 
+type MainMessage =
+  | MainResponse
+  | {
+      type: "bridge-token-loaded";
+      token: string;
+    };
+
 type ConnectionState = "connected" | "disconnected" | "reconnecting";
 
 const bridgeUrl = "ws://localhost:8787";
 const INITIAL_RECONNECT_DELAY_MS = 500;
 const MAX_RECONNECT_DELAY_MS = 5000;
+const STARTUP_TOKEN_TIMEOUT_MS = 150;
 
 const CONNECTION_UI: Record<ConnectionState, { status: string; hint: string }> = {
   connected: {
@@ -41,15 +49,28 @@ function requireElement(id: string): HTMLElement {
   return element;
 }
 
+function requireInputElement(id: string): HTMLInputElement {
+  const element = requireElement(id);
+  if (!(element instanceof HTMLInputElement)) {
+    throw new Error(`Expected #${id} to be an input element`);
+  }
+  return element;
+}
+
 const statusEl = requireElement("status");
 const dotEl = requireElement("dot");
 const urlEl = requireElement("url");
 const hintEl = requireElement("hint");
+const tokenInput = requireInputElement("token");
+const toggleTokenButton = requireElement("toggle-token");
 const reconnectButton = requireElement("reconnect");
 
 let socket: WebSocket | undefined;
 let reconnectTimer: number | undefined;
+let initialConnectTimer: number | undefined;
 let reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+let currentToken = "";
+let hasInitialConnectionStarted = false;
 const pendingRequests = new Map<string, BridgeRequest>();
 
 urlEl.textContent = bridgeUrl;
@@ -91,7 +112,7 @@ function parseBridgeRequest(data: unknown): BridgeRequest | null {
   };
 }
 
-function parseMainResponse(data: unknown): MainResponse | null {
+function parseMainMessage(data: unknown): MainMessage | null {
   if (!isRecord(data)) {
     return null;
   }
@@ -99,6 +120,12 @@ function parseMainResponse(data: unknown): MainResponse | null {
   const pluginMessage = data.pluginMessage;
   if (!isRecord(pluginMessage)) {
     return null;
+  }
+  if (pluginMessage.type === "bridge-token-loaded") {
+    return {
+      type: "bridge-token-loaded",
+      token: typeof pluginMessage.token === "string" ? pluginMessage.token : "",
+    };
   }
   if (pluginMessage.type !== "mcp-result" && pluginMessage.type !== "mcp-error") {
     return null;
@@ -113,6 +140,15 @@ function parseMainResponse(data: unknown): MainResponse | null {
     payload: pluginMessage.payload,
     error: typeof pluginMessage.error === "string" ? pluginMessage.error : undefined,
   };
+}
+
+function buildBridgeUrl(token: string): string {
+  const trimmed = token.trim();
+  if (trimmed.length === 0) {
+    return bridgeUrl;
+  }
+
+  return `${bridgeUrl}?token=${encodeURIComponent(trimmed)}`;
 }
 
 function setConnectionState(state: ConnectionState) {
@@ -156,7 +192,7 @@ function connect(initialState: ConnectionState = "disconnected") {
   socket = undefined;
   previousSocket?.close();
 
-  const currentSocket = new WebSocket(bridgeUrl);
+  const currentSocket = new WebSocket(buildBridgeUrl(currentToken));
   socket = currentSocket;
 
   currentSocket.addEventListener("open", () => {
@@ -211,9 +247,45 @@ function connect(initialState: ConnectionState = "disconnected") {
   });
 }
 
+function saveAndReconnect(rawToken: string) {
+  const nextToken = rawToken.trim();
+  const changed = nextToken !== currentToken;
+  currentToken = nextToken;
+  tokenInput.value = nextToken;
+
+  if (changed) {
+    parent.postMessage(
+      {
+        pluginMessage: {
+          type: "save-bridge-token",
+          token: nextToken,
+        },
+      },
+      "*",
+    );
+  }
+
+  reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+  connect("reconnecting");
+}
+
 window.onmessage = (event: MessageEvent<unknown>) => {
-  const message = parseMainResponse(event.data);
+  const message = parseMainMessage(event.data);
   if (!message) {
+    return;
+  }
+
+  if (message.type === "bridge-token-loaded") {
+    if (initialConnectTimer !== undefined) {
+      window.clearTimeout(initialConnectTimer);
+      initialConnectTimer = undefined;
+    }
+
+    currentToken = message.token.trim();
+    tokenInput.value = currentToken;
+    hasInitialConnectionStarted = true;
+    reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+    connect();
     return;
   }
 
@@ -238,9 +310,35 @@ window.onmessage = (event: MessageEvent<unknown>) => {
   );
 };
 
-reconnectButton.addEventListener("click", () => {
-  reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
-  connect("reconnecting");
+toggleTokenButton.addEventListener("click", () => {
+  const isHidden = tokenInput.type === "password";
+  tokenInput.type = isHidden ? "text" : "password";
+  toggleTokenButton.textContent = isHidden ? "Hide" : "Show";
+  toggleTokenButton.setAttribute("aria-label", isHidden ? "Hide token" : "Show token");
+  toggleTokenButton.setAttribute("aria-pressed", isHidden ? "true" : "false");
 });
 
-connect();
+tokenInput.addEventListener("change", () => {
+  saveAndReconnect(tokenInput.value);
+});
+
+tokenInput.addEventListener("keydown", (event: KeyboardEvent) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    saveAndReconnect(tokenInput.value);
+  }
+});
+
+reconnectButton.addEventListener("click", () => {
+  saveAndReconnect(tokenInput.value);
+});
+
+initialConnectTimer = window.setTimeout(() => {
+  initialConnectTimer = undefined;
+  if (!hasInitialConnectionStarted) {
+    hasInitialConnectionStarted = true;
+    connect();
+  }
+}, STARTUP_TOKEN_TIMEOUT_MS);
+
+parent.postMessage({ pluginMessage: { type: "load-bridge-token" } }, "*");
