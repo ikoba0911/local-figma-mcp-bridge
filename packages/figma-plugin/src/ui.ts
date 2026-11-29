@@ -1,22 +1,30 @@
-type BridgeRequest = {
+interface BridgeRequest {
   id: string;
   type: "command";
   command: string;
   payload?: unknown;
-};
+}
 
-type MainResponse = {
+interface MainResponse {
   type: "mcp-result" | "mcp-error";
   requestId: string;
   payload?: unknown;
   error?: string;
-};
+}
+
+function requireElement(id: string): HTMLElement {
+  const element = document.getElementById(id);
+  if (!element) {
+    throw new Error(`Missing required UI element: #${id}`);
+  }
+  return element;
+}
 
 const bridgeUrl = "ws://localhost:8787";
-const statusEl = document.getElementById("status")!;
-const dotEl = document.getElementById("dot")!;
-const urlEl = document.getElementById("url")!;
-const reconnectButton = document.getElementById("reconnect")!;
+const statusEl = requireElement("status");
+const dotEl = requireElement("dot");
+const urlEl = requireElement("url");
+const reconnectButton = requireElement("reconnect");
 
 let socket: WebSocket | undefined;
 let reconnectTimer: number | undefined;
@@ -48,6 +56,31 @@ function clearReconnectTimer() {
   reconnectTimer = undefined;
 }
 
+function isBridgeRequest(value: unknown): value is BridgeRequest {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+
+  const candidate = value as Partial<BridgeRequest>;
+  return (
+    candidate.type === "command" &&
+    typeof candidate.id === "string" &&
+    typeof candidate.command === "string"
+  );
+}
+
+function isMainResponse(value: unknown): value is MainResponse {
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+
+  const candidate = value as Partial<MainResponse>;
+  return (
+    (candidate.type === "mcp-result" || candidate.type === "mcp-error") &&
+    typeof candidate.requestId === "string"
+  );
+}
+
 function connect() {
   clearReconnectTimer();
 
@@ -76,27 +109,45 @@ function connect() {
   });
 
   currentSocket.addEventListener("message", (event) => {
-    const request = JSON.parse(event.data) as BridgeRequest;
-    if (request.type !== "command") return;
+    if (typeof event.data !== "string") {
+      return;
+    }
 
-    pendingRequests.set(request.id, request);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+
+    if (!isBridgeRequest(parsed)) {
+      return;
+    }
+
+    pendingRequests.set(parsed.id, parsed);
     parent.postMessage(
       {
         pluginMessage: {
           type: "mcp-command",
-          requestId: request.id,
-          command: request.command,
-          payload: request.payload
-        }
+          requestId: parsed.id,
+          command: parsed.command,
+          payload: parsed.payload,
+        },
       },
-      "*"
+      "*",
     );
   });
 }
 
-window.onmessage = (event) => {
-  const message = event.data.pluginMessage as MainResponse | undefined;
-  if (!message || !("requestId" in message)) return;
+window.onmessage = (event: MessageEvent<unknown>) => {
+  if (!event.data || typeof event.data !== "object" || !("pluginMessage" in event.data)) {
+    return;
+  }
+
+  const message = (event.data as { pluginMessage?: unknown }).pluginMessage;
+  if (!isMainResponse(message)) {
+    return;
+  }
 
   const request = pendingRequests.get(message.requestId);
   if (!request) return;
@@ -110,8 +161,8 @@ window.onmessage = (event) => {
       id: message.requestId,
       type: message.type === "mcp-error" ? "error" : "result",
       payload: message.payload,
-      error: message.error
-    })
+      error: message.error,
+    }),
   );
 };
 

@@ -14,7 +14,7 @@ await esbuild.build({
   outfile: join(dist, "main.js"),
   bundle: true,
   target: "es2017",
-  format: "iife"
+  format: "iife",
 });
 
 const uiBuild = await esbuild.build({
@@ -22,13 +22,13 @@ const uiBuild = await esbuild.build({
   bundle: true,
   target: "es2017",
   format: "iife",
-  write: false
+  write: false,
 });
 
 const uiHtml = await readFile(join(packageRoot, "src/ui.html"), "utf8");
 const uiJs = uiBuild.outputFiles[0].text;
 await writeFile(
   join(dist, "ui.html"),
-  uiHtml.replace('<script src="ui.js"></script>', `<script>\n${uiJs}\n</script>`)
+  uiHtml.replace('<script src="ui.js"></script>', `<script>\n${uiJs}\n</script>`),
 );
 await copyFile(join(packageRoot, "src/manifest.json"), join(dist, "manifest.json"));

@@ -13,8 +13,17 @@
     max: 4
   };
   figma.showUI(__html__, { width: 320, height: 140, themeColors: true });
-  figma.ui.onmessage = async (message) => {
-    if (message.type !== "mcp-command") return;
+  function isCommandMessage(message) {
+    if (!message || typeof message !== "object") {
+      return false;
+    }
+    const candidate = message;
+    return candidate.type === "mcp-command" && typeof candidate.requestId === "string" && typeof candidate.command === "string";
+  }
+  async function handleUiMessage(message) {
+    if (!isCommandMessage(message)) {
+      return;
+    }
     try {
       const payload = await runCommand(message.command, message.payload);
       figma.ui.postMessage({
@@ -29,6 +38,9 @@
         error: error instanceof Error ? error.message : String(error)
       });
     }
+  }
+  figma.ui.onmessage = (message) => {
+    void handleUiMessage(message);
   };
   async function runCommand(command, payload) {
     switch (command) {
@@ -111,8 +123,10 @@
     if ("strokes" in node) serialized.strokes = serializePaints(node.strokes);
     if ("effects" in node) serialized.effects = node.effects;
     if ("layoutMode" in node) serialized.layoutMode = node.layoutMode;
-    if ("primaryAxisSizingMode" in node) serialized.primaryAxisSizingMode = node.primaryAxisSizingMode;
-    if ("counterAxisSizingMode" in node) serialized.counterAxisSizingMode = node.counterAxisSizingMode;
+    if ("primaryAxisSizingMode" in node)
+      serialized.primaryAxisSizingMode = node.primaryAxisSizingMode;
+    if ("counterAxisSizingMode" in node)
+      serialized.counterAxisSizingMode = node.counterAxisSizingMode;
     if (depth > 0 && "children" in node) {
       serialized.children = node.children.map((child) => serializeNode(child, depth - 1));
     }
@@ -162,7 +176,7 @@
   }
   function formatNumberRangeError(key, options) {
     const kind = options.integer ? "an integer" : "a finite number";
-    return `${key} must be ${kind} between ${options.min} and ${options.max}.`;
+    return `${key} must be ${kind} between ${String(options.min)} and ${String(options.max)}.`;
   }
   function readString(payload, key, fallback) {
     if (!payload || typeof payload !== "object") return fallback;

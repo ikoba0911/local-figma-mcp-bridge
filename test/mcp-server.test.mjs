@@ -102,8 +102,8 @@ class McpServerHarness {
         clearTimeout(entry.timer);
         entry.reject(
           new Error(
-            `MCP server exited before responding to request ${id} (code=${code}, signal=${signal}). stderr: ${this.stderr}`
-          )
+            `MCP server exited before responding to request ${id} (code=${code}, signal=${signal}). stderr: ${this.stderr}`,
+          ),
         );
       }
       this.pending.clear();
@@ -116,18 +116,21 @@ class McpServerHarness {
       env: {
         ...process.env,
         FIGMA_BRIDGE_HOST: "127.0.0.1",
-        FIGMA_BRIDGE_PORT: String(port)
+        FIGMA_BRIDGE_PORT: String(port),
       },
-      stdio: ["pipe", "pipe", "pipe"]
+      stdio: ["pipe", "pipe", "pipe"],
     });
 
     const harness = new McpServerHarness(child, port);
     const initResponse = await harness.request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "baseline-test-client", version: "0.1.0" }
+      clientInfo: { name: "baseline-test-client", version: "0.1.0" },
     });
-    assert.ok(initResponse.result, `Expected initialize result, got: ${JSON.stringify(initResponse)}`);
+    assert.ok(
+      initResponse.result,
+      `Expected initialize result, got: ${JSON.stringify(initResponse)}`,
+    );
     harness.notify("notifications/initialized");
     harness.initResult = initResponse.result;
     return harness;
@@ -179,7 +182,7 @@ class McpServerHarness {
           if (this.child.exitCode === null && this.child.signalCode === null) {
             this.child.kill("SIGKILL");
           }
-        })
+        }),
       ]);
     }
   }
@@ -187,7 +190,11 @@ class McpServerHarness {
 
 function parseToolJson(response) {
   assert.ok(response.result, `Expected tool result, got: ${JSON.stringify(response)}`);
-  assert.notEqual(response.result.isError, true, `Unexpected tool error: ${JSON.stringify(response.result)}`);
+  assert.notEqual(
+    response.result.isError,
+    true,
+    `Unexpected tool error: ${JSON.stringify(response.result)}`,
+  );
   return JSON.parse(response.result.content[0].text);
 }
 
@@ -217,7 +224,7 @@ describe("MCP server WebSocket bridge integration", () => {
       "figma_export_selection",
       "figma_file_info",
       "figma_get_selection",
-      "figma_status"
+      "figma_status",
     ]);
   });
 
@@ -286,24 +293,24 @@ describe("MCP server WebSocket bridge integration", () => {
       JSON.stringify({
         id: secondReq.id,
         type: "result",
-        payload: { exports: [{ id: "1:2", format: "PNG", base64: "iVBORw==" }] }
-      })
+        payload: { exports: [{ id: "1:2", format: "PNG", base64: "iVBORw==" }] },
+      }),
     );
     plugin.send(
       JSON.stringify({
         id: firstReq.id,
         type: "result",
-        payload: { rootName: "Product UI", selection: [{ id: "1:2", name: "Header" }] }
-      })
+        payload: { rootName: "Product UI", selection: [{ id: "1:2", name: "Header" }] },
+      }),
     );
 
     const [selectionRes, exportRes] = await Promise.all([selectionCall, exportCall]);
     assert.deepEqual(parseToolJson(selectionRes), {
       rootName: "Product UI",
-      selection: [{ id: "1:2", name: "Header" }]
+      selection: [{ id: "1:2", name: "Header" }],
     });
     assert.deepEqual(parseToolJson(exportRes), {
-      exports: [{ id: "1:2", format: "PNG", base64: "iVBORw==" }]
+      exports: [{ id: "1:2", format: "PNG", base64: "iVBORw==" }],
     });
   });
 
@@ -320,8 +327,8 @@ describe("MCP server WebSocket bridge integration", () => {
         JSON.stringify({
           id: request.id,
           type: "error",
-          error: "Select at least one node in Figma before exporting."
-        })
+          error: "Select at least one node in Figma before exporting.",
+        }),
       );
     });
 
@@ -334,9 +341,15 @@ describe("MCP server WebSocket bridge integration", () => {
     const server = await startServer();
 
     const invalidDepth = await server.callTool("figma_get_selection", { depth: 99 });
-    assert.ok(invalidDepth.error || invalidDepth.result?.isError, "Out-of-range depth must fail validation");
+    assert.ok(
+      invalidDepth.error || invalidDepth.result?.isError,
+      "Out-of-range depth must fail validation",
+    );
 
     const invalidFormat = await server.callTool("figma_export_selection", { format: "JPEG" });
-    assert.ok(invalidFormat.error || invalidFormat.result?.isError, "Unsupported format must fail validation");
+    assert.ok(
+      invalidFormat.error || invalidFormat.result?.isError,
+      "Unsupported format must fail validation",
+    );
   });
 });

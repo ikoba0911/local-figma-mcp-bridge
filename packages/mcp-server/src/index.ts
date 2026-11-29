@@ -3,27 +3,28 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { WebSocket, WebSocketServer } from "ws";
+import type { RawData } from "ws";
 
-type BridgeRequest = {
+interface BridgeRequest {
   id: string;
   type: "command";
   command: string;
   payload?: unknown;
-};
+}
 
-type BridgeResponse = {
+interface BridgeResponse {
   id: string;
   type: "result" | "error";
   payload?: unknown;
   error?: string;
-};
+}
 
-type PendingRequest = {
+interface PendingRequest {
   socket: WebSocket;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timeout: NodeJS.Timeout;
-};
+}
 
 const DEFAULT_BRIDGE_PORT = 8787;
 const MIN_PORT = 1;
@@ -41,6 +42,16 @@ function formatError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function rawDataToString(raw: RawData): string {
+  if (Array.isArray(raw)) {
+    return Buffer.concat(raw).toString("utf8");
+  }
+  if (raw instanceof ArrayBuffer) {
+    return Buffer.from(raw).toString("utf8");
+  }
+  return raw.toString("utf8");
+}
+
 function parseBridgePort(rawPort: string | undefined): number {
   if (rawPort === undefined) {
     return DEFAULT_BRIDGE_PORT;
@@ -49,14 +60,14 @@ function parseBridgePort(rawPort: string | undefined): number {
   const trimmed = rawPort.trim();
   if (!/^\d+$/.test(trimmed)) {
     throw new Error(
-      `Invalid FIGMA_BRIDGE_PORT "${rawPort}": expected an integer between ${MIN_PORT} and ${MAX_PORT}.`
+      `Invalid FIGMA_BRIDGE_PORT "${rawPort}": expected an integer between ${String(MIN_PORT)} and ${String(MAX_PORT)}.`,
     );
   }
 
   const parsed = Number(trimmed);
   if (!Number.isSafeInteger(parsed) || parsed < MIN_PORT || parsed > MAX_PORT) {
     throw new Error(
-      `Invalid FIGMA_BRIDGE_PORT "${rawPort}": expected an integer between ${MIN_PORT} and ${MAX_PORT}.`
+      `Invalid FIGMA_BRIDGE_PORT "${rawPort}": expected an integer between ${String(MIN_PORT)} and ${String(MAX_PORT)}.`,
     );
   }
 
@@ -106,19 +117,19 @@ function closeSupersededSocket(socket: WebSocket) {
 const wss = new WebSocketServer({
   host,
   port,
-  maxPayload: MAX_WS_PAYLOAD_BYTES
+  maxPayload: MAX_WS_PAYLOAD_BYTES,
 });
 
 wss.on("error", (error) => {
   const code = (error as NodeJS.ErrnoException).code;
   if (code === "EADDRINUSE") {
     logError(
-      `WebSocket bridge port ${port} on ${host} is already in use (EADDRINUSE). Set FIGMA_BRIDGE_PORT to an available port.`
+      `WebSocket bridge port ${String(port)} on ${host} is already in use (EADDRINUSE). Set FIGMA_BRIDGE_PORT to an available port.`,
     );
     return;
   }
 
-  logError(`WebSocket server error on ${host}:${port}: ${formatError(error)}`);
+  logError(`WebSocket server error on ${host}:${String(port)}: ${formatError(error)}`);
 });
 
 wss.on("connection", (socket) => {
@@ -134,7 +145,7 @@ wss.on("connection", (socket) => {
   if (previousSocket && previousSocket !== socket) {
     rejectPendingRequests(
       "Figma plugin connection was replaced by a new connection.",
-      previousSocket
+      previousSocket,
     );
     closeSupersededSocket(previousSocket);
   }
@@ -142,7 +153,7 @@ wss.on("connection", (socket) => {
   socket.on("message", (raw) => {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(raw.toString());
+      parsed = JSON.parse(rawDataToString(raw));
     } catch {
       return;
     }
@@ -152,9 +163,12 @@ wss.on("connection", (socket) => {
     }
 
     const response = parsed as Partial<BridgeResponse>;
-    if ((response.type === "result" || response.type === "error") && typeof response.id === "string") {
+    if (
+      (response.type === "result" || response.type === "error") &&
+      typeof response.id === "string"
+    ) {
       const entry = pending.get(response.id);
-      if (!entry || entry.socket !== socket) return;
+      if (entry?.socket !== socket) return;
 
       clearTimeout(entry.timeout);
       pending.delete(response.id);
@@ -189,8 +203,8 @@ wss.on("connection", (socket) => {
 
     const closeReason = reason.length > 0 ? ` (${reason.toString()})` : "";
     rejectPendingRequests(
-      `Figma plugin disconnected before responding (code ${code}${closeReason}).`,
-      socket
+      `Figma plugin disconnected before responding (code ${String(code)}${closeReason}).`,
+      socket,
     );
   });
 });
@@ -201,9 +215,9 @@ function isPluginConnected() {
 
 function sendToPlugin(command: string, payload?: unknown) {
   const activeSocket = pluginSocket;
-  if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
+  if (activeSocket?.readyState !== WebSocket.OPEN) {
     return Promise.reject(
-      new Error("Figma plugin is not connected. Run the Local Figma MCP Bridge plugin in Figma.")
+      new Error("Figma plugin is not connected. Run the Local Figma MCP Bridge plugin in Figma."),
     );
   }
 
@@ -226,7 +240,7 @@ function sendToPlugin(command: string, payload?: unknown) {
       clearTimeout(entry.timeout);
       pending.delete(id);
       entry.reject(
-        new Error(`Failed to send Figma plugin command "${command}": ${formatError(error)}`)
+        new Error(`Failed to send Figma plugin command "${command}": ${formatError(error)}`),
       );
     };
 
@@ -247,15 +261,15 @@ function asText(value: unknown) {
     content: [
       {
         type: "text" as const,
-        text: typeof value === "string" ? value : JSON.stringify(value, null, 2)
-      }
-    ]
+        text: typeof value === "string" ? value : JSON.stringify(value, null, 2),
+      },
+    ],
   };
 }
 
 const server = new McpServer({
   name: "local-figma-mcp-bridge",
-  version: "0.1.0"
+  version: "0.1.0",
 });
 
 server.registerTool(
@@ -263,14 +277,16 @@ server.registerTool(
   {
     title: "Figma bridge status",
     description: "Check whether the local Figma plugin bridge is connected.",
-    inputSchema: {}
+    inputSchema: {},
   },
-  async () =>
-    asText({
-      websocket: `ws://${host}:${port}`,
-      connected: isPluginConnected(),
-      lastPluginSeenAt
-    })
+  () =>
+    Promise.resolve(
+      asText({
+        websocket: `ws://${host}:${String(port)}`,
+        connected: isPluginConnected(),
+        lastPluginSeenAt,
+      }),
+    ),
 );
 
 server.registerTool(
@@ -278,9 +294,9 @@ server.registerTool(
   {
     title: "Figma file info",
     description: "Get basic information about the open Figma file and current page.",
-    inputSchema: {}
+    inputSchema: {},
   },
-  async () => asText(await sendToPlugin("fileInfo"))
+  async () => asText(await sendToPlugin("fileInfo")),
 );
 
 server.registerTool(
@@ -289,10 +305,10 @@ server.registerTool(
     title: "Get Figma selection",
     description: "Return a JSON summary of the currently selected Figma nodes.",
     inputSchema: {
-      depth: z.number().int().min(0).max(5).default(2)
-    }
+      depth: z.number().int().min(0).max(5).default(2),
+    },
   },
-  async ({ depth }) => asText(await sendToPlugin("getSelection", { depth }))
+  async ({ depth }) => asText(await sendToPlugin("getSelection", { depth })),
 );
 
 server.registerTool(
@@ -302,10 +318,10 @@ server.registerTool(
     description: "Export the current Figma selection as SVG or PNG. Result is base64 encoded.",
     inputSchema: {
       format: z.enum(["SVG", "PNG"]).default("SVG"),
-      scale: z.number().min(0.1).max(4).default(1)
-    }
+      scale: z.number().min(0.1).max(4).default(1),
+    },
   },
-  async ({ format, scale }) => asText(await sendToPlugin("exportSelection", { format, scale }))
+  async ({ format, scale }) => asText(await sendToPlugin("exportSelection", { format, scale })),
 );
 
 const transport = new StdioServerTransport();
@@ -341,7 +357,9 @@ function shutdown(reason: string): Promise<void> {
 
     await new Promise<void>((resolve) => {
       try {
-        wss.close(() => resolve());
+        wss.close(() => {
+          resolve();
+        });
       } catch (error) {
         logError(`Error closing WebSocket server: ${formatError(error)}`);
         resolve();
