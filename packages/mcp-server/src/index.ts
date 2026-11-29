@@ -125,7 +125,6 @@ try {
   logError(formatError(error));
   process.exit(1);
 }
-
 const pending = new Map<string, PendingRequest>();
 
 let pluginSocket: WebSocket | undefined;

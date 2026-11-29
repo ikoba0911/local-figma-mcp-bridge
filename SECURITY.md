@@ -20,4 +20,4 @@ Do not commit real Figma exports, customer assets, screenshots, logs, `.env` fil
 
 ## Reporting Issues
 
-If you find a vulnerability, please report it privately to the repository maintainer instead of opening a public issue with exploit details.
+If you find a vulnerability, please [report it privately through GitHub](https://github.com/ikoba0911/local-figma-mcp-bridge/security/advisories/new) instead of opening a public issue with exploit details.

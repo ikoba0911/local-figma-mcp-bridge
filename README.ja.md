@@ -60,6 +60,11 @@ Figma からローカル MCP サーバへ送信される可能性があるデー
 - `FIGMA_BRIDGE_TOKEN` を設定しない限り WebSocket client は認証されません（Plugin UI 側のトークン設定は後続対応予定です）。信頼できるマシン上でのみ実行し、host は `localhost` に固定してください。
 - 実際の Figma 書き出しアセット、`.env` ファイル、access token、ログ、生成された scratch output を commit しないでください。
 
+## 前提条件
+
+- Node.js >= 20（npm を含む）
+- Figma Desktop（ローカル開発用 Plugin を manifest からインポートするために必要）
+
 ## セットアップ
 
 ```bash
@@ -73,13 +78,20 @@ npm run build
 2. `Plugins > Development > Import plugin from manifest...` を選ぶ
 3. `packages/figma-plugin/dist/manifest.json` を選択する
 4. `Local Figma MCP Bridge` を実行する
-5. ローカル MCP サーバが起動していると、Plugin UI が自動的に接続します
+5. ローカル MCP サーバが起動すると、Plugin UI が自動的に接続します
 
-UI が `Disconnected` と表示される場合は、ローカル MCP サーバを起動して Plugin の自動再接続を待ってください。
+### `Disconnected` と表示される場合
+
+stdio 型の MCP client（Codex や Claude Desktop など）は、設定して起動すると通常 `packages/mcp-server/dist/index.js` を自動的に立ち上げ、`localhost:8787` で WebSocket ブリッジを開始します。
+
+- UI が `Disconnected` のままの場合は、まず MCP client が起動しており、このサーバが設定されているかを確認したうえで、Plugin の自動再接続を待ってください（または `Reconnect` をクリックしてください）。
+- MCP client を使わずに単体で起動・動作確認したい場合のみ、手動でサーバを起動してください。
 
 ```bash
 npm run dev:mcp
 ```
+
+> **注意:** MCP client がすでにこのサーバを起動している状態で `npm run dev:mcp` を同時に実行しないでください。デフォルトでは両方のプロセスが `8787` ポートを使用しようとするため、ポート競合（`EADDRINUSE`）が発生します。
 
 ## MCP Client 設定
 
@@ -101,19 +113,38 @@ stdio server をサポートする MCP client であれば、このブリッジ�
 }
 ```
 
-任意の環境変数:
+### 環境変数とポート設定
+
+MCP サーバ側の任意の環境変数:
 
 - `FIGMA_BRIDGE_HOST`: WebSocket host。デフォルトは `localhost`。非ループバック host（`127.0.0.1`、`::1`、`localhost` 以外）は `FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1` を設定しない限り拒否されます。
 - `FIGMA_BRIDGE_PORT`: WebSocket port。デフォルトは `8787`。
 - `FIGMA_BRIDGE_TOKEN`: 任意の共有トークン。設定すると WebSocket 接続時に `?token=<value>` クエリパラメータが必須になります。
 - `FIGMA_BRIDGE_ALLOW_NON_LOOPBACK`: `1` を設定すると `FIGMA_BRIDGE_HOST` への非ループバックアドレスのバインドを許可します（`stderr` に警告を出力します）。
 
+> **重要:** Figma Plugin は現在 `packages/figma-plugin/src/ui.ts` で接続先が `ws://localhost:8787` にハードコードされており、`packages/figma-plugin/src/manifest.json` でも `http://localhost:8787` と `ws://localhost:8787` のみ許可しています。MCP サーバ側だけで `FIGMA_BRIDGE_HOST` や `FIGMA_BRIDGE_PORT` を変更しても、Plugin は `Disconnected` のまま接続できません。
+
+ホストやポートを変更する場合は、以下の手順を行ってください。
+
+1. `packages/figma-plugin/src/ui.ts` の `bridgeUrl` を `ws://<host>:<port>` に合わせて更新する
+2. `packages/figma-plugin/src/manifest.json` の `networkAccess.devAllowedDomains` に `http://<host>:<port>` と `ws://<host>:<port>` を設定する
+3. `npm run build:figma`（または `npm run build`）で Plugin を再ビルドする
+4. Figma Desktop で Plugin を再起動する（manifest のネットワーク許可を変更した場合は `packages/figma-plugin/dist/manifest.json` を再インポートしてください）
+5. MCP client の設定（または `npm run dev:mcp` 実行時の環境変数）で、同じ `FIGMA_BRIDGE_HOST` / `FIGMA_BRIDGE_PORT` を指定する
+
 ## MCP Tools
 
-- `figma_status`: Figma Plugin が接続されているか確認する
+- `figma_status`: Figma Plugin ブリッジの接続状態を確認し、WebSocket URL・接続可否・最終接続時刻を返す
+  - パラメータ: なし
 - `figma_file_info`: 開いている Figma ファイルと現在ページの基本情報を取得する
-- `figma_get_selection`: 選択中の Figma ノードの JSON 要約を返す。任意の `depth` パラメータの上限は `5`
-- `figma_export_selection`: 現在の Figma 選択範囲を base64 エンコードされた `SVG` または `PNG` として書き出す
+  - パラメータ: なし
+- `figma_get_selection`: 選択中の Figma ノードの JSON 要約を返す
+  - パラメータ:
+    - `depth`（任意、整数 `0`〜`5`、デフォルト: `2`）: 子ノードをたどる最大階層数
+- `figma_export_selection`: 現在の Figma 選択範囲を base64 エンコードされた `SVG` または `PNG` として書き出す（Figma 上で 1 つ以上のノードを選択している必要があります）
+  - パラメータ:
+    - `format`（任意、`"SVG"` | `"PNG"`、デフォルト: `"SVG"`）: 書き出し形式
+    - `scale`（任意、数値 `0.1`〜`4`、デフォルト: `1`）: 書き出し倍率（`PNG` 書き出し時に適用）
 
 ## Figma Manifest のネットワークアクセス
 
