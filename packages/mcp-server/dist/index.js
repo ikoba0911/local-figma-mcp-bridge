@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -10,6 +10,9 @@ const COMMAND_TIMEOUT_MS = 20_000;
 // 16 MiB allows large base64-encoded SVG/PNG exports while bounding memory usage.
 const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
 const WS_CLOSE_NORMAL = 1000;
+const DEFAULT_BRIDGE_HOST = "localhost";
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+const TOKEN_QUERY_PARAM = "token";
 function logError(message) {
     console.error(`[local-figma-mcp-bridge] ${message}`);
 }
@@ -38,7 +41,43 @@ catch (error) {
     logError(formatError(error));
     process.exit(1);
 }
-const host = process.env.FIGMA_BRIDGE_HOST ?? "localhost";
+function isLoopbackHost(rawHost) {
+    return LOOPBACK_HOSTS.has(rawHost.trim().toLowerCase());
+}
+function resolveBridgeHost(rawHost, allowNonLoopback) {
+    const resolved = rawHost ?? DEFAULT_BRIDGE_HOST;
+    if (isLoopbackHost(resolved)) {
+        return resolved;
+    }
+    if (!allowNonLoopback) {
+        throw new Error(`Refusing to bind the WebSocket bridge to non-loopback host "${resolved}". ` +
+            "The bridge exposes the open Figma file to anything that can reach the port. " +
+            "Use 127.0.0.1, ::1, or localhost, or set FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1 to opt in explicitly.");
+    }
+    logError(`WARNING: FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1 is set and the bridge will listen on "${resolved}". ` +
+        "Other machines on the network may be able to read your Figma data. " +
+        "Set FIGMA_BRIDGE_TOKEN and restrict access with a firewall.");
+    return resolved;
+}
+function resolveBridgeToken(rawToken) {
+    if (rawToken === undefined) {
+        return undefined;
+    }
+    if (rawToken.length === 0) {
+        throw new Error("FIGMA_BRIDGE_TOKEN is set but empty. Unset it or provide a non-empty token.");
+    }
+    return rawToken;
+}
+let host;
+let bridgeToken;
+try {
+    host = resolveBridgeHost(process.env.FIGMA_BRIDGE_HOST, process.env.FIGMA_BRIDGE_ALLOW_NON_LOOPBACK === "1");
+    bridgeToken = resolveBridgeToken(process.env.FIGMA_BRIDGE_TOKEN);
+}
+catch (error) {
+    logError(formatError(error));
+    process.exit(1);
+}
 const pending = new Map();
 let pluginSocket;
 let lastPluginSeenAt;
@@ -67,10 +106,47 @@ function closeSupersededSocket(socket) {
         socket.terminate();
     }
 }
+function sha256(value) {
+    return createHash("sha256").update(value).digest();
+}
+function isTokenValid(request, expectedToken) {
+    let provided;
+    try {
+        provided = new URL(request.url ?? "/", "http://localhost").searchParams.get(TOKEN_QUERY_PARAM);
+    }
+    catch {
+        return false;
+    }
+    if (provided === null) {
+        return false;
+    }
+    // Hashing first gives equal-length buffers, which timingSafeEqual requires.
+    return timingSafeEqual(sha256(provided), sha256(expectedToken));
+}
+// Browsers always send an Origin header on WebSocket handshakes, so any web origin is a
+// cross-site connection attempt. The Figma plugin UI iframe sends no Origin or "null".
+function isOriginAllowed(origin) {
+    return origin === undefined || origin === "null";
+}
+function verifyClient(info, callback) {
+    const originHeader = info.req.headers.origin;
+    if (!isOriginAllowed(originHeader)) {
+        logError(`Rejected WebSocket connection with disallowed Origin "${String(originHeader)}".`);
+        callback(false, 403, "Forbidden origin");
+        return;
+    }
+    if (bridgeToken !== undefined && !isTokenValid(info.req, bridgeToken)) {
+        logError("Rejected WebSocket connection with a missing or invalid token.");
+        callback(false, 401, "Unauthorized");
+        return;
+    }
+    callback(true);
+}
 const wss = new WebSocketServer({
     host,
     port,
-    maxPayload: MAX_WS_PAYLOAD_BYTES
+    maxPayload: MAX_WS_PAYLOAD_BYTES,
+    verifyClient
 });
 wss.on("error", (error) => {
     const code = error.code;
