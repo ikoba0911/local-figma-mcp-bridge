@@ -74,6 +74,42 @@
         outline: 2px solid var(--figma-color-border-selected, #0969da);
         outline-offset: 1px;
       }
+
+      .token-field {
+        display: grid;
+        gap: 4px;
+      }
+
+      .token-field label {
+        color: var(--figma-color-text-secondary, #59636e);
+        font-size: 11px;
+      }
+
+      .token-input-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .token-input-row input {
+        flex: 1;
+        min-width: 0;
+        border: 1px solid var(--figma-color-border, #d0d7de);
+        border-radius: 6px;
+        background: var(--figma-color-bg-secondary, #f6f8fa);
+        color: var(--figma-color-text, #1f2328);
+        padding: 5px 8px;
+        font: inherit;
+      }
+
+      .token-input-row input::placeholder {
+        color: var(--figma-color-text-tertiary, #8c959f);
+      }
+
+      .token-input-row input:focus-visible {
+        outline: 2px solid var(--figma-color-border-selected, #0969da);
+        outline-offset: 1px;
+      }
     </style>
   </head>
   <body>
@@ -83,6 +119,21 @@
         <strong id="status">Disconnected</strong>
       </div>
       <div>Bridge: <code id="url">ws://localhost:8787</code></div>
+      <div class="token-field">
+        <label for="token">Bridge token</label>
+        <div class="token-input-row">
+          <input
+            id="token"
+            type="password"
+            placeholder="Optional bridge token"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button id="toggle-token" type="button" aria-label="Show token" aria-pressed="false">
+            Show
+          </button>
+        </div>
+      </div>
       <div id="hint">Waiting for the local MCP server.</div>
       <button id="reconnect" type="button">Reconnect</button>
     </main>

@@ -74,6 +74,42 @@
         outline: 2px solid var(--figma-color-border-selected, #0969da);
         outline-offset: 1px;
       }
+
+      .token-field {
+        display: grid;
+        gap: 4px;
+      }
+
+      .token-field label {
+        color: var(--figma-color-text-secondary, #59636e);
+        font-size: 11px;
+      }
+
+      .token-input-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .token-input-row input {
+        flex: 1;
+        min-width: 0;
+        border: 1px solid var(--figma-color-border, #d0d7de);
+        border-radius: 6px;
+        background: var(--figma-color-bg-secondary, #f6f8fa);
+        color: var(--figma-color-text, #1f2328);
+        padding: 5px 8px;
+        font: inherit;
+      }
+
+      .token-input-row input::placeholder {
+        color: var(--figma-color-text-tertiary, #8c959f);
+      }
+
+      .token-input-row input:focus-visible {
+        outline: 2px solid var(--figma-color-border-selected, #0969da);
+        outline-offset: 1px;
+      }
     </style>
   </head>
   <body>
@@ -83,6 +119,21 @@
         <strong id="status">Disconnected</strong>
       </div>
       <div>Bridge: <code id="url">ws://localhost:8787</code></div>
+      <div class="token-field">
+        <label for="token">Bridge token</label>
+        <div class="token-input-row">
+          <input
+            id="token"
+            type="password"
+            placeholder="Optional bridge token"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button id="toggle-token" type="button" aria-label="Show token" aria-pressed="false">
+            Show
+          </button>
+        </div>
+      </div>
       <div id="hint">Waiting for the local MCP server.</div>
       <button id="reconnect" type="button">Reconnect</button>
     </main>
@@ -93,6 +144,7 @@
   var bridgeUrl = "ws://localhost:8787";
   var INITIAL_RECONNECT_DELAY_MS = 500;
   var MAX_RECONNECT_DELAY_MS = 5e3;
+  var STARTUP_TOKEN_TIMEOUT_MS = 150;
   var CONNECTION_UI = {
     connected: {
       status: "Connected",
@@ -114,14 +166,26 @@
     }
     return element;
   }
+  function requireInputElement(id) {
+    const element = requireElement(id);
+    if (!(element instanceof HTMLInputElement)) {
+      throw new Error(`Expected #${id} to be an input element`);
+    }
+    return element;
+  }
   var statusEl = requireElement("status");
   var dotEl = requireElement("dot");
   var urlEl = requireElement("url");
   var hintEl = requireElement("hint");
+  var tokenInput = requireInputElement("token");
+  var toggleTokenButton = requireElement("toggle-token");
   var reconnectButton = requireElement("reconnect");
   var socket;
   var reconnectTimer;
+  var initialConnectTimer;
   var reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+  var currentToken = "";
+  var hasInitialConnectionStarted = false;
   var pendingRequests = /* @__PURE__ */ new Map();
   urlEl.textContent = bridgeUrl;
   function isRecord(value) {
@@ -155,13 +219,19 @@
       payload: parsed.payload
     };
   }
-  function parseMainResponse(data) {
+  function parseMainMessage(data) {
     if (!isRecord(data)) {
       return null;
     }
     const pluginMessage = data.pluginMessage;
     if (!isRecord(pluginMessage)) {
       return null;
+    }
+    if (pluginMessage.type === "bridge-token-loaded") {
+      return {
+        type: "bridge-token-loaded",
+        token: typeof pluginMessage.token === "string" ? pluginMessage.token : ""
+      };
     }
     if (pluginMessage.type !== "mcp-result" && pluginMessage.type !== "mcp-error") {
       return null;
@@ -175,6 +245,13 @@
       payload: pluginMessage.payload,
       error: typeof pluginMessage.error === "string" ? pluginMessage.error : void 0
     };
+  }
+  function buildBridgeUrl(token) {
+    const trimmed = token.trim();
+    if (trimmed.length === 0) {
+      return bridgeUrl;
+    }
+    return `${bridgeUrl}?token=${encodeURIComponent(trimmed)}`;
   }
   function setConnectionState(state) {
     const { status, hint } = CONNECTION_UI[state];
@@ -208,7 +285,7 @@
     const previousSocket = socket;
     socket = void 0;
     previousSocket == null ? void 0 : previousSocket.close();
-    const currentSocket = new WebSocket(bridgeUrl);
+    const currentSocket = new WebSocket(buildBridgeUrl(currentToken));
     socket = currentSocket;
     currentSocket.addEventListener("open", () => {
       if (socket !== currentSocket) {
@@ -253,9 +330,40 @@
       );
     });
   }
+  function saveAndReconnect(rawToken) {
+    const nextToken = rawToken.trim();
+    const changed = nextToken !== currentToken;
+    currentToken = nextToken;
+    tokenInput.value = nextToken;
+    if (changed) {
+      parent.postMessage(
+        {
+          pluginMessage: {
+            type: "save-bridge-token",
+            token: nextToken
+          }
+        },
+        "*"
+      );
+    }
+    reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+    connect("reconnecting");
+  }
   window.onmessage = (event) => {
-    const message = parseMainResponse(event.data);
+    const message = parseMainMessage(event.data);
     if (!message) {
+      return;
+    }
+    if (message.type === "bridge-token-loaded") {
+      if (initialConnectTimer !== void 0) {
+        window.clearTimeout(initialConnectTimer);
+        initialConnectTimer = void 0;
+      }
+      currentToken = message.token.trim();
+      tokenInput.value = currentToken;
+      hasInitialConnectionStarted = true;
+      reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+      connect();
       return;
     }
     const request = pendingRequests.get(message.requestId);
@@ -275,11 +383,33 @@
       })
     );
   };
-  reconnectButton.addEventListener("click", () => {
-    reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
-    connect("reconnecting");
+  toggleTokenButton.addEventListener("click", () => {
+    const isHidden = tokenInput.type === "password";
+    tokenInput.type = isHidden ? "text" : "password";
+    toggleTokenButton.textContent = isHidden ? "Hide" : "Show";
+    toggleTokenButton.setAttribute("aria-label", isHidden ? "Hide token" : "Show token");
+    toggleTokenButton.setAttribute("aria-pressed", isHidden ? "true" : "false");
   });
-  connect();
+  tokenInput.addEventListener("change", () => {
+    saveAndReconnect(tokenInput.value);
+  });
+  tokenInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      saveAndReconnect(tokenInput.value);
+    }
+  });
+  reconnectButton.addEventListener("click", () => {
+    saveAndReconnect(tokenInput.value);
+  });
+  initialConnectTimer = window.setTimeout(() => {
+    initialConnectTimer = void 0;
+    if (!hasInitialConnectionStarted) {
+      hasInitialConnectionStarted = true;
+      connect();
+    }
+  }, STARTUP_TOKEN_TIMEOUT_MS);
+  parent.postMessage({ pluginMessage: { type: "load-bridge-token" } }, "*");
 })();
 
 </script>

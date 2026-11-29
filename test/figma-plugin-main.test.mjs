@@ -14,6 +14,7 @@ function createPluginHarness(overrides = {}) {
   const postedMessages = [];
   const pendingWaiters = [];
   const showUICalls = [];
+  const storage = new Map();
 
   const figma = {
     mixed: mixedSymbol,
@@ -23,6 +24,17 @@ function createPluginHarness(overrides = {}) {
       id: "0:1",
       name: "Components",
       selection: [],
+    },
+    clientStorage: {
+      async getAsync(key) {
+        return storage.get(key);
+      },
+      async setAsync(key, value) {
+        storage.set(key, value);
+      },
+      async deleteAsync(key) {
+        storage.delete(key);
+      },
     },
     showUI(html, options) {
       showUICalls.push({ html, options: structuredClone(options) });
@@ -52,22 +64,34 @@ function createPluginHarness(overrides = {}) {
 
   vm.runInContext(mainBundleSource, context, { filename: "figma-plugin/dist/main.js" });
 
-  async function sendCommand(command, payload, requestId = "req-1") {
+  async function sendUiMessageForPost(message) {
     const startIndex = postedMessages.length;
     const posted = new Promise((resolve) => {
       pendingWaiters.push(resolve);
     });
-    figma.ui.onmessage({
+    figma.ui.onmessage(message);
+    await posted;
+    return postedMessages[startIndex];
+  }
+
+  async function sendCommand(command, payload, requestId = "req-1") {
+    return sendUiMessageForPost({
       type: "mcp-command",
       requestId,
       command,
       payload,
     });
-    await posted;
-    return postedMessages[startIndex];
   }
 
-  return { figma, mixedSymbol, postedMessages, showUICalls, sendCommand };
+  return {
+    figma,
+    mixedSymbol,
+    postedMessages,
+    showUICalls,
+    storage,
+    sendCommand,
+    sendUiMessageForPost,
+  };
 }
 
 describe("Figma plugin main bundle behavior", () => {
@@ -76,11 +100,35 @@ describe("Figma plugin main bundle behavior", () => {
 
     assert.equal(showUICalls.length, 1);
     assert.equal(showUICalls[0].html, "<html><body>Mock UI</body></html>");
-    assert.deepEqual(showUICalls[0].options, { width: 320, height: 140, themeColors: true });
+    assert.deepEqual(showUICalls[0].options, { width: 320, height: 220, themeColors: true });
     assert.equal(typeof figma.ui.onmessage, "function");
 
     await figma.ui.onmessage({ type: "other-event", requestId: "ignored" });
     assert.equal(postedMessages.length, 0);
+  });
+
+  it("loads, persists, and clears the optional bridge token via clientStorage", async () => {
+    const { figma, storage, sendUiMessageForPost } = createPluginHarness();
+
+    const initial = await sendUiMessageForPost({ type: "load-bridge-token" });
+    assert.deepEqual(initial, { type: "bridge-token-loaded", token: "" });
+
+    figma.ui.onmessage({ type: "save-bridge-token", token: "  secret-token-123  " });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(storage.get("bridgeToken"), "secret-token-123");
+
+    const loaded = await sendUiMessageForPost({ type: "load-bridge-token" });
+    assert.deepEqual(loaded, {
+      type: "bridge-token-loaded",
+      token: "secret-token-123",
+    });
+
+    figma.ui.onmessage({ type: "save-bridge-token", token: "   " });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(storage.has("bridgeToken"), false);
+
+    const cleared = await sendUiMessageForPost({ type: "load-bridge-token" });
+    assert.deepEqual(cleared, { type: "bridge-token-loaded", token: "" });
   });
 
   it("returns file and current page metadata for fileInfo", async () => {
