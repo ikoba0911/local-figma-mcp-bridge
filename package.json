@@ -22,13 +22,22 @@
     "build:mcp": "npm run build -w packages/mcp-server",
     "build:figma": "npm run build -w packages/figma-plugin",
     "typecheck": "npm run typecheck --workspaces --if-present",
+    "lint": "eslint . --max-warnings 0",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
     "test": "node --test"
   },
   "workspaces": [
     "packages/*"
   ],
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@figma/plugin-typings": "^1.103.0",
-    "typescript": "^5.8.0"
+    "eslint": "^10.16.0",
+    "eslint-config-prettier": "^10.1.9",
+    "globals": "^17.14.0",
+    "prettier": "^3.10.1",
+    "typescript": "^5.8.0",
+    "typescript-eslint": "^8.74.0"
   }
 }

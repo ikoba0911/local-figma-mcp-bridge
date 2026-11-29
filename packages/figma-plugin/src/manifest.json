@@ -8,9 +8,6 @@
   "editorType": ["figma", "figjam"],
   "networkAccess": {
     "allowedDomains": ["none"],
-    "devAllowedDomains": [
-      "http://localhost:8787",
-      "ws://localhost:8787"
-    ]
+    "devAllowedDomains": ["http://localhost:8787", "ws://localhost:8787"]
   }
 }

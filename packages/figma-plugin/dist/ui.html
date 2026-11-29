@@ -6,7 +6,9 @@
     <style>
       body {
         margin: 0;
-        font: 12px/1.45 Inter, sans-serif;
+        font:
+          12px/1.45 Inter,
+          sans-serif;
         color: #1f2328;
         background: #ffffff;
       }
@@ -65,11 +67,18 @@
 "use strict";
 (() => {
   // src/ui.ts
+  function requireElement(id) {
+    const element = document.getElementById(id);
+    if (!element) {
+      throw new Error(`Missing required UI element: #${id}`);
+    }
+    return element;
+  }
   var bridgeUrl = "ws://localhost:8787";
-  var statusEl = document.getElementById("status");
-  var dotEl = document.getElementById("dot");
-  var urlEl = document.getElementById("url");
-  var reconnectButton = document.getElementById("reconnect");
+  var statusEl = requireElement("status");
+  var dotEl = requireElement("dot");
+  var urlEl = requireElement("url");
+  var reconnectButton = requireElement("reconnect");
   var socket;
   var reconnectTimer;
   var reconnectDelayMs = 500;
@@ -92,6 +101,20 @@
     window.clearTimeout(reconnectTimer);
     reconnectTimer = void 0;
   }
+  function isBridgeRequest(value) {
+    if (!value || typeof value !== "object") {
+      return false;
+    }
+    const candidate = value;
+    return candidate.type === "command" && typeof candidate.id === "string" && typeof candidate.command === "string";
+  }
+  function isMainResponse(value) {
+    if (!value || typeof value !== "object") {
+      return false;
+    }
+    const candidate = value;
+    return (candidate.type === "mcp-result" || candidate.type === "mcp-error") && typeof candidate.requestId === "string";
+  }
   function connect() {
     clearReconnectTimer();
     socket == null ? void 0 : socket.close();
@@ -112,16 +135,26 @@
       setConnected(false);
     });
     currentSocket.addEventListener("message", (event) => {
-      const request = JSON.parse(event.data);
-      if (request.type !== "command") return;
-      pendingRequests.set(request.id, request);
+      if (typeof event.data !== "string") {
+        return;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(event.data);
+      } catch (e) {
+        return;
+      }
+      if (!isBridgeRequest(parsed)) {
+        return;
+      }
+      pendingRequests.set(parsed.id, parsed);
       parent.postMessage(
         {
           pluginMessage: {
             type: "mcp-command",
-            requestId: request.id,
-            command: request.command,
-            payload: request.payload
+            requestId: parsed.id,
+            command: parsed.command,
+            payload: parsed.payload
           }
         },
         "*"
@@ -129,8 +162,13 @@
     });
   }
   window.onmessage = (event) => {
+    if (!event.data || typeof event.data !== "object" || !("pluginMessage" in event.data)) {
+      return;
+    }
     const message = event.data.pluginMessage;
-    if (!message || !("requestId" in message)) return;
+    if (!isMainResponse(message)) {
+      return;
+    }
     const request = pendingRequests.get(message.requestId);
     if (!request) return;
     pendingRequests.delete(message.requestId);

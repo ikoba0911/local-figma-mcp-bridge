@@ -101,9 +101,7 @@ Any MCP client that supports stdio servers can use this bridge. Add the built MC
   "mcpServers": {
     "local-figma": {
       "command": "node",
-      "args": [
-        "/absolute/path/to/packages/mcp-server/dist/index.js"
-      ],
+      "args": ["/absolute/path/to/packages/mcp-server/dist/index.js"],
       "env": {
         "FIGMA_BRIDGE_PORT": "8787"
       }
@@ -151,10 +149,7 @@ The plugin manifest uses:
 {
   "networkAccess": {
     "allowedDomains": ["none"],
-    "devAllowedDomains": [
-      "http://localhost:8787",
-      "ws://localhost:8787"
-    ]
+    "devAllowedDomains": ["http://localhost:8787", "ws://localhost:8787"]
   }
 }
 ```

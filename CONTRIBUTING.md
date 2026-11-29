@@ -10,12 +10,14 @@ Thanks for your interest in improving Local Figma MCP Bridge. See [README.md](RE
 
 ```sh
 npm ci
+npm run format:check
+npm run lint
 npm run typecheck
 npm run build
 npm test
 ```
 
-Run all three checks before opening a pull request.
+Run all five checks before opening a pull request.
 
 ## Workflow
 

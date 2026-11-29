@@ -12,6 +12,7 @@ const mainBundleSource = await readFile(mainBundlePath, "utf8");
 function createPluginHarness(overrides = {}) {
   const mixedSymbol = Symbol("figma.mixed");
   const postedMessages = [];
+  const pendingWaiters = [];
   const showUICalls = [];
 
   const figma = {
@@ -21,7 +22,7 @@ function createPluginHarness(overrides = {}) {
     currentPage: {
       id: "0:1",
       name: "Components",
-      selection: []
+      selection: [],
     },
     showUI(html, options) {
       showUICalls.push({ html, options: structuredClone(options) });
@@ -33,28 +34,36 @@ function createPluginHarness(overrides = {}) {
       onmessage: undefined,
       postMessage(message) {
         postedMessages.push(structuredClone(message));
-      }
+        const waiter = pendingWaiters.shift();
+        if (waiter) {
+          waiter();
+        }
+      },
     },
-    ...overrides
+    ...overrides,
   };
 
   const context = vm.createContext({
     figma,
     __html__: "<html><body>Mock UI</body></html>",
     btoa: globalThis.btoa,
-    Uint8Array
+    Uint8Array,
   });
 
   vm.runInContext(mainBundleSource, context, { filename: "figma-plugin/dist/main.js" });
 
   async function sendCommand(command, payload, requestId = "req-1") {
     const startIndex = postedMessages.length;
-    await figma.ui.onmessage({
+    const posted = new Promise((resolve) => {
+      pendingWaiters.push(resolve);
+    });
+    figma.ui.onmessage({
       type: "mcp-command",
       requestId,
       command,
-      payload
+      payload,
     });
+    await posted;
     return postedMessages[startIndex];
   }
 
@@ -81,8 +90,8 @@ describe("Figma plugin main bundle behavior", () => {
       currentPage: {
         id: "1:2",
         name: "Checkout",
-        selection: [{ id: "10:1", name: "Card", type: "FRAME" }]
-      }
+        selection: [{ id: "10:1", name: "Card", type: "FRAME" }],
+      },
     });
 
     const response = await sendCommand("fileInfo", undefined, "req-file-info");
@@ -95,9 +104,9 @@ describe("Figma plugin main bundle behavior", () => {
         currentPage: {
           id: "1:2",
           name: "Checkout",
-          selectionCount: 1
-        }
-      }
+          selectionCount: 1,
+        },
+      },
     });
   });
 
@@ -112,7 +121,7 @@ describe("Figma plugin main bundle behavior", () => {
       x: 1.234,
       y: 2.678,
       width: 40.555,
-      height: 16.004
+      height: 16.004,
     };
     const child = {
       id: "2:1",
@@ -121,7 +130,7 @@ describe("Figma plugin main bundle behavior", () => {
       visible: true,
       locked: true,
       fills: mixed,
-      children: [grandchild]
+      children: [grandchild],
     };
     const rootNode = {
       id: "1:1",
@@ -135,14 +144,14 @@ describe("Figma plugin main bundle behavior", () => {
       height: 44.123,
       fills: [
         { type: "SOLID", visible: true, opacity: 1, color: { r: 1, g: 0.5, b: 0 } },
-        { type: "GRADIENT_LINEAR", visible: false, opacity: 0.5 }
+        { type: "GRADIENT_LINEAR", visible: false, opacity: 0.5 },
       ],
       strokes: [{ type: "SOLID", visible: true, opacity: 0.8, color: { r: 0, g: 0, b: 1 } }],
       effects: [{ type: "DROP_SHADOW", visible: true }],
       layoutMode: "HORIZONTAL",
       primaryAxisSizingMode: "AUTO",
       counterAxisSizingMode: "FIXED",
-      children: [child]
+      children: [child],
     };
 
     const { sendCommand } = createPluginHarness({
@@ -150,8 +159,8 @@ describe("Figma plugin main bundle behavior", () => {
       currentPage: {
         id: "0:1",
         name: "Page 1",
-        selection: [rootNode]
-      }
+        selection: [rootNode],
+      },
     });
 
     const depthZero = await sendCommand("getSelection", { depth: 0 }, "req-d0");
@@ -163,10 +172,10 @@ describe("Figma plugin main bundle behavior", () => {
     assert.equal(serializedD0.height, 44.12);
     assert.deepEqual(serializedD0.fills, [
       { type: "SOLID", visible: true, opacity: 1, color: { r: 255, g: 127.5, b: 0 } },
-      { type: "GRADIENT_LINEAR", visible: false, opacity: 0.5 }
+      { type: "GRADIENT_LINEAR", visible: false, opacity: 0.5 },
     ]);
     assert.deepEqual(serializedD0.strokes, [
-      { type: "SOLID", visible: true, opacity: 0.8, color: { r: 0, g: 0, b: 255 } }
+      { type: "SOLID", visible: true, opacity: 0.8, color: { r: 0, g: 0, b: 255 } },
     ]);
     assert.equal(serializedD0.layoutMode, "HORIZONTAL");
     assert.equal(serializedD0.children, undefined);
@@ -179,7 +188,7 @@ describe("Figma plugin main bundle behavior", () => {
     // Omitted or undefined depth falls back to default depth 2
     for (const [label, payload] of [
       ["omitted", {}],
-      ["undefined", { depth: undefined }]
+      ["undefined", { depth: undefined }],
     ]) {
       const defaultDepth = await sendCommand("getSelection", payload, `req-d-default-${label}`);
       assert.equal(defaultDepth.type, "mcp-result");
@@ -194,12 +203,12 @@ describe("Figma plugin main bundle behavior", () => {
       ["nan", Number.NaN],
       ["float", 1.5],
       ["negative", -1],
-      ["too-large", 6]
+      ["too-large", 6],
     ]) {
       const invalidRes = await sendCommand(
         "getSelection",
         { depth: invalidDepth },
-        `req-d-invalid-${label}`
+        `req-d-invalid-${label}`,
       );
       assert.equal(invalidRes.type, "mcp-error");
       assert.equal(invalidRes.error, "depth must be an integer between 0 and 5.");
@@ -227,10 +236,10 @@ describe("Figma plugin main bundle behavior", () => {
             async exportAsync(settings) {
               exportCalls.push(structuredClone(settings));
               return settings.format === "SVG" ? svgBytes : pngBytes;
-            }
-          }
-        ]
-      }
+            },
+          },
+        ],
+      },
     });
 
     const svgRes = await harness.sendCommand("exportSelection", undefined, "req-svg");
@@ -242,15 +251,19 @@ describe("Figma plugin main bundle behavior", () => {
         name: "Icon",
         format: "SVG",
         mimeType: "image/svg+xml",
-        base64: Buffer.from(svgBytes).toString("base64")
-      }
+        base64: Buffer.from(svgBytes).toString("base64"),
+      },
     ]);
 
-    const pngRes = await harness.sendCommand("exportSelection", { format: "png", scale: 2 }, "req-png");
+    const pngRes = await harness.sendCommand(
+      "exportSelection",
+      { format: "png", scale: 2 },
+      "req-png",
+    );
     assert.equal(pngRes.type, "mcp-result");
     assert.deepEqual(exportCalls[1], {
       format: "PNG",
-      constraint: { type: "SCALE", value: 2 }
+      constraint: { type: "SCALE", value: 2 },
     });
     assert.deepEqual(pngRes.payload.exports, [
       {
@@ -258,11 +271,15 @@ describe("Figma plugin main bundle behavior", () => {
         name: "Icon",
         format: "PNG",
         mimeType: "image/png",
-        base64: Buffer.from(pngBytes).toString("base64")
-      }
+        base64: Buffer.from(pngBytes).toString("base64"),
+      },
     ]);
 
-    const invalidFormatRes = await harness.sendCommand("exportSelection", { format: "GIF" }, "req-bad-format");
+    const invalidFormatRes = await harness.sendCommand(
+      "exportSelection",
+      { format: "GIF" },
+      "req-bad-format",
+    );
     assert.equal(invalidFormatRes.type, "mcp-error");
     assert.match(invalidFormatRes.error, /SVG or PNG/);
   });
@@ -273,7 +290,7 @@ describe("Figma plugin main bundle behavior", () => {
     assert.deepEqual(response, {
       type: "mcp-error",
       requestId: "req-unknown",
-      error: "Unknown command: nonExistentCommand"
+      error: "Unknown command: nonExistentCommand",
     });
   });
 });

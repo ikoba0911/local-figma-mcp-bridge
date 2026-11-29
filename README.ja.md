@@ -101,9 +101,7 @@ stdio server をサポートする MCP client であれば、このブリッジ�
   "mcpServers": {
     "local-figma": {
       "command": "node",
-      "args": [
-        "/absolute/path/to/packages/mcp-server/dist/index.js"
-      ],
+      "args": ["/absolute/path/to/packages/mcp-server/dist/index.js"],
       "env": {
         "FIGMA_BRIDGE_PORT": "8787"
       }
@@ -151,10 +149,7 @@ Plugin manifest では次の設定を使っています。
 {
   "networkAccess": {
     "allowedDomains": ["none"],
-    "devAllowedDomains": [
-      "http://localhost:8787",
-      "ws://localhost:8787"
-    ]
+    "devAllowedDomains": ["http://localhost:8787", "ws://localhost:8787"]
   }
 }
 ```
