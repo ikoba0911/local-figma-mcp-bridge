@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -17,37 +18,143 @@ type BridgeResponse = {
   error?: string;
 };
 
-const port = Number(process.env.FIGMA_BRIDGE_PORT ?? 8787);
-const host = process.env.FIGMA_BRIDGE_HOST ?? "localhost";
-const pending = new Map<
-  string,
-  {
-    resolve: (value: unknown) => void;
-    reject: (error: Error) => void;
-    timeout: NodeJS.Timeout;
+type PendingRequest = {
+  socket: WebSocket;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timeout: NodeJS.Timeout;
+};
+
+const DEFAULT_BRIDGE_PORT = 8787;
+const MIN_PORT = 1;
+const MAX_PORT = 65535;
+const COMMAND_TIMEOUT_MS = 20_000;
+// 16 MiB allows large base64-encoded SVG/PNG exports while bounding memory usage.
+const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const WS_CLOSE_NORMAL = 1000;
+
+function logError(message: string) {
+  console.error(`[local-figma-mcp-bridge] ${message}`);
+}
+
+function formatError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function parseBridgePort(rawPort: string | undefined): number {
+  if (rawPort === undefined) {
+    return DEFAULT_BRIDGE_PORT;
   }
->();
+
+  const trimmed = rawPort.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid FIGMA_BRIDGE_PORT "${rawPort}": expected an integer between ${MIN_PORT} and ${MAX_PORT}.`
+    );
+  }
+
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < MIN_PORT || parsed > MAX_PORT) {
+    throw new Error(
+      `Invalid FIGMA_BRIDGE_PORT "${rawPort}": expected an integer between ${MIN_PORT} and ${MAX_PORT}.`
+    );
+  }
+
+  return parsed;
+}
+
+let port: number;
+try {
+  port = parseBridgePort(process.env.FIGMA_BRIDGE_PORT);
+} catch (error) {
+  logError(formatError(error));
+  process.exit(1);
+}
+
+const host = process.env.FIGMA_BRIDGE_HOST ?? "localhost";
+const pending = new Map<string, PendingRequest>();
 
 let pluginSocket: WebSocket | undefined;
 let lastPluginSeenAt: string | undefined;
+let shutdownPromise: Promise<void> | undefined;
 
-const wss = new WebSocketServer({ host, port });
+function rejectPendingRequests(reason: string, targetSocket?: WebSocket) {
+  for (const [id, entry] of Array.from(pending.entries())) {
+    if (targetSocket !== undefined && entry.socket !== targetSocket) {
+      continue;
+    }
+
+    clearTimeout(entry.timeout);
+    pending.delete(id);
+    entry.reject(new Error(reason));
+  }
+}
+
+function closeSupersededSocket(socket: WebSocket) {
+  try {
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.close(WS_CLOSE_NORMAL, "Replaced by a newer plugin connection");
+    } else if (socket.readyState === WebSocket.CONNECTING) {
+      socket.terminate();
+    }
+  } catch (error) {
+    logError(`Failed to close superseded plugin socket cleanly: ${formatError(error)}`);
+    socket.terminate();
+  }
+}
+
+const wss = new WebSocketServer({
+  host,
+  port,
+  maxPayload: MAX_WS_PAYLOAD_BYTES
+});
+
+wss.on("error", (error) => {
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code === "EADDRINUSE") {
+    logError(
+      `WebSocket bridge port ${port} on ${host} is already in use (EADDRINUSE). Set FIGMA_BRIDGE_PORT to an available port.`
+    );
+    return;
+  }
+
+  logError(`WebSocket server error on ${host}:${port}: ${formatError(error)}`);
+});
 
 wss.on("connection", (socket) => {
+  if (shutdownPromise) {
+    socket.terminate();
+    return;
+  }
+
+  const previousSocket = pluginSocket;
   pluginSocket = socket;
   lastPluginSeenAt = new Date().toISOString();
 
+  if (previousSocket && previousSocket !== socket) {
+    rejectPendingRequests(
+      "Figma plugin connection was replaced by a new connection.",
+      previousSocket
+    );
+    closeSupersededSocket(previousSocket);
+  }
+
   socket.on("message", (raw) => {
-    let response: BridgeResponse;
+    let parsed: unknown;
     try {
-      response = JSON.parse(raw.toString()) as BridgeResponse;
+      parsed = JSON.parse(raw.toString());
     } catch {
       return;
     }
 
-    if (response.type === "result" || response.type === "error") {
+    if (!parsed || typeof parsed !== "object") {
+      return;
+    }
+
+    const response = parsed as Partial<BridgeResponse>;
+    if ((response.type === "result" || response.type === "error") && typeof response.id === "string") {
       const entry = pending.get(response.id);
-      if (!entry) return;
+      if (!entry || entry.socket !== socket) return;
 
       clearTimeout(entry.timeout);
       pending.delete(response.id);
@@ -60,10 +167,31 @@ wss.on("connection", (socket) => {
     }
   });
 
-  socket.on("close", () => {
+  socket.on("error", (error) => {
+    const message = formatError(error);
+    logError(`Plugin WebSocket error: ${message}`);
+
     if (pluginSocket === socket) {
       pluginSocket = undefined;
     }
+
+    rejectPendingRequests(`Figma plugin WebSocket error: ${message}`, socket);
+
+    if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+      socket.terminate();
+    }
+  });
+
+  socket.on("close", (code, reason) => {
+    if (pluginSocket === socket) {
+      pluginSocket = undefined;
+    }
+
+    const closeReason = reason.length > 0 ? ` (${reason.toString()})` : "";
+    rejectPendingRequests(
+      `Figma plugin disconnected before responding (code ${code}${closeReason}).`,
+      socket
+    );
   });
 });
 
@@ -72,21 +200,45 @@ function isPluginConnected() {
 }
 
 function sendToPlugin(command: string, payload?: unknown) {
-  if (!isPluginConnected() || !pluginSocket) {
-    throw new Error("Figma plugin is not connected. Run the Local Figma MCP Bridge plugin in Figma.");
+  const activeSocket = pluginSocket;
+  if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) {
+    return Promise.reject(
+      new Error("Figma plugin is not connected. Run the Local Figma MCP Bridge plugin in Figma.")
+    );
   }
 
-  const id = crypto.randomUUID();
+  const id = randomUUID();
   const request: BridgeRequest = { id, type: "command", command, payload };
+  const serialized = JSON.stringify(request);
 
   return new Promise<unknown>((resolve, reject) => {
     const timeout = setTimeout(() => {
       pending.delete(id);
       reject(new Error(`Timed out waiting for Figma plugin command: ${command}`));
-    }, 20_000);
+    }, COMMAND_TIMEOUT_MS);
 
-    pending.set(id, { resolve, reject, timeout });
-    pluginSocket?.send(JSON.stringify(request));
+    pending.set(id, { socket: activeSocket, resolve, reject, timeout });
+
+    const failSend = (error: unknown) => {
+      const entry = pending.get(id);
+      if (!entry) return;
+
+      clearTimeout(entry.timeout);
+      pending.delete(id);
+      entry.reject(
+        new Error(`Failed to send Figma plugin command "${command}": ${formatError(error)}`)
+      );
+    };
+
+    try {
+      activeSocket.send(serialized, (error) => {
+        if (error) {
+          failSend(error);
+        }
+      });
+    } catch (error) {
+      failSend(error);
+    }
   });
 }
 
@@ -157,4 +309,75 @@ server.registerTool(
 );
 
 const transport = new StdioServerTransport();
-await server.connect(transport);
+
+function shutdown(reason: string): Promise<void> {
+  if (shutdownPromise) {
+    return shutdownPromise;
+  }
+
+  shutdownPromise = (async () => {
+    process.off("SIGINT", handleSigint);
+    process.off("SIGTERM", handleSigterm);
+    process.stdin.off("end", handleStdinClose);
+    process.stdin.off("close", handleStdinClose);
+
+    try {
+      await server.close();
+    } catch (error) {
+      logError(`Error closing MCP server: ${formatError(error)}`);
+    }
+
+    rejectPendingRequests(`MCP server shutting down (${reason}).`);
+
+    const activeSocket = pluginSocket;
+    pluginSocket = undefined;
+
+    for (const client of wss.clients) {
+      client.terminate();
+    }
+    if (activeSocket && activeSocket.readyState !== WebSocket.CLOSED) {
+      activeSocket.terminate();
+    }
+
+    await new Promise<void>((resolve) => {
+      try {
+        wss.close(() => resolve());
+      } catch (error) {
+        logError(`Error closing WebSocket server: ${formatError(error)}`);
+        resolve();
+      }
+    });
+  })();
+
+  return shutdownPromise;
+}
+
+const handleSigint = () => {
+  void shutdown("SIGINT");
+};
+const handleSigterm = () => {
+  void shutdown("SIGTERM");
+};
+const handleStdinClose = () => {
+  void shutdown("stdio closed");
+};
+
+transport.onclose = () => {
+  void shutdown("stdio transport closed");
+};
+transport.onerror = (error) => {
+  logError(`MCP stdio transport error: ${formatError(error)}`);
+};
+
+process.once("SIGINT", handleSigint);
+process.once("SIGTERM", handleSigterm);
+process.stdin.once("end", handleStdinClose);
+process.stdin.once("close", handleStdinClose);
+
+try {
+  await server.connect(transport);
+} catch (error) {
+  logError(`Failed to start MCP server: ${formatError(error)}`);
+  await shutdown("startup failure");
+  process.exit(1);
+}
