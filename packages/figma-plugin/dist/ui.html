@@ -6,7 +6,9 @@
     <style>
       body {
         margin: 0;
-        font: 12px/1.45 Inter, sans-serif;
+        font:
+          12px/1.45 Inter,
+          sans-serif;
         color: var(--figma-color-text, #1f2328);
         background: var(--figma-color-bg, #ffffff);
       }
@@ -105,11 +107,18 @@
       hint: "Reconnecting to the local MCP server..."
     }
   };
-  var statusEl = document.getElementById("status");
-  var dotEl = document.getElementById("dot");
-  var urlEl = document.getElementById("url");
-  var hintEl = document.getElementById("hint");
-  var reconnectButton = document.getElementById("reconnect");
+  function requireElement(id) {
+    const element = document.getElementById(id);
+    if (!element) {
+      throw new Error(`Missing required UI element: #${id}`);
+    }
+    return element;
+  }
+  var statusEl = requireElement("status");
+  var dotEl = requireElement("dot");
+  var urlEl = requireElement("url");
+  var hintEl = requireElement("hint");
+  var reconnectButton = requireElement("reconnect");
   var socket;
   var reconnectTimer;
   var reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
@@ -122,7 +131,9 @@
     return typeof value === "string" && value.trim().length > 0;
   }
   function parseBridgeRequest(data) {
-    if (typeof data !== "string") return null;
+    if (typeof data !== "string") {
+      return null;
+    }
     let parsed;
     try {
       parsed = JSON.parse(data);
@@ -130,7 +141,9 @@
       console.warn("Ignored malformed WebSocket message", error);
       return null;
     }
-    if (!isRecord(parsed) || parsed.type !== "command") return null;
+    if (!isRecord(parsed) || parsed.type !== "command") {
+      return null;
+    }
     if (!isNonEmptyString(parsed.id) || !isNonEmptyString(parsed.command)) {
       console.warn("Ignored WebSocket command missing id or command");
       return null;
@@ -143,13 +156,19 @@
     };
   }
   function parseMainResponse(data) {
-    if (!isRecord(data)) return null;
+    if (!isRecord(data)) {
+      return null;
+    }
     const pluginMessage = data.pluginMessage;
-    if (!isRecord(pluginMessage)) return null;
+    if (!isRecord(pluginMessage)) {
+      return null;
+    }
     if (pluginMessage.type !== "mcp-result" && pluginMessage.type !== "mcp-error") {
       return null;
     }
-    if (!isNonEmptyString(pluginMessage.requestId)) return null;
+    if (!isNonEmptyString(pluginMessage.requestId)) {
+      return null;
+    }
     return {
       type: pluginMessage.type,
       requestId: pluginMessage.requestId,
@@ -166,7 +185,9 @@
   }
   function scheduleReconnect() {
     setConnectionState("reconnecting");
-    if (reconnectTimer !== void 0) return;
+    if (reconnectTimer !== void 0) {
+      return;
+    }
     reconnectTimer = window.setTimeout(() => {
       reconnectTimer = void 0;
       connect("reconnecting");
@@ -174,7 +195,9 @@
     reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
   }
   function clearReconnectTimer() {
-    if (reconnectTimer === void 0) return;
+    if (reconnectTimer === void 0) {
+      return;
+    }
     window.clearTimeout(reconnectTimer);
     reconnectTimer = void 0;
   }
@@ -188,24 +211,34 @@
     const currentSocket = new WebSocket(bridgeUrl);
     socket = currentSocket;
     currentSocket.addEventListener("open", () => {
-      if (socket !== currentSocket) return;
+      if (socket !== currentSocket) {
+        return;
+      }
       reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
       setConnectionState("connected");
     });
     currentSocket.addEventListener("close", () => {
-      if (socket !== currentSocket) return;
+      if (socket !== currentSocket) {
+        return;
+      }
       pendingRequests.clear();
       scheduleReconnect();
     });
     currentSocket.addEventListener("error", () => {
-      if (socket !== currentSocket) return;
+      if (socket !== currentSocket) {
+        return;
+      }
       pendingRequests.clear();
       setConnectionState("disconnected");
     });
     currentSocket.addEventListener("message", (event) => {
-      if (socket !== currentSocket) return;
+      if (socket !== currentSocket) {
+        return;
+      }
       const request = parseBridgeRequest(event.data);
-      if (!request) return;
+      if (!request) {
+        return;
+      }
       pendingRequests.set(request.id, request);
       parent.postMessage(
         {
@@ -222,11 +255,17 @@
   }
   window.onmessage = (event) => {
     const message = parseMainResponse(event.data);
-    if (!message) return;
+    if (!message) {
+      return;
+    }
     const request = pendingRequests.get(message.requestId);
-    if (!request) return;
+    if (!request) {
+      return;
+    }
     pendingRequests.delete(message.requestId);
-    if ((socket == null ? void 0 : socket.readyState) !== WebSocket.OPEN) return;
+    if ((socket == null ? void 0 : socket.readyState) !== WebSocket.OPEN) {
+      return;
+    }
     socket.send(
       JSON.stringify({
         id: message.requestId,

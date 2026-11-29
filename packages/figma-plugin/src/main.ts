@@ -1,11 +1,11 @@
-type CommandMessage = {
+interface CommandMessage {
   type: "mcp-command";
   requestId: string;
   command: string;
   payload?: unknown;
-};
+}
 
-type SerializedNode = {
+interface SerializedNode {
   id: string;
   name: string;
   type: string;
@@ -22,27 +22,65 @@ type SerializedNode = {
   primaryAxisSizingMode?: string;
   counterAxisSizingMode?: string;
   children?: SerializedNode[];
+}
+
+interface NumberValidationOptions {
+  min: number;
+  max: number;
+  integer?: boolean;
+}
+
+const DEPTH_DEFAULT = 2;
+const DEPTH_BOUNDS: NumberValidationOptions = {
+  min: 0,
+  max: 5,
+  integer: true,
+};
+
+const SCALE_DEFAULT = 1;
+const SCALE_BOUNDS: NumberValidationOptions = {
+  min: 0.1,
+  max: 4,
 };
 
 figma.showUI(__html__, { width: 320, height: 140, themeColors: true });
 
-figma.ui.onmessage = async (message: CommandMessage) => {
-  if (message.type !== "mcp-command") return;
+function isCommandMessage(message: unknown): message is CommandMessage {
+  if (!message || typeof message !== "object") {
+    return false;
+  }
+
+  const candidate = message as Partial<CommandMessage>;
+  return (
+    candidate.type === "mcp-command" &&
+    typeof candidate.requestId === "string" &&
+    typeof candidate.command === "string"
+  );
+}
+
+async function handleUiMessage(message: unknown): Promise<void> {
+  if (!isCommandMessage(message)) {
+    return;
+  }
 
   try {
     const payload = await runCommand(message.command, message.payload);
     figma.ui.postMessage({
       type: "mcp-result",
       requestId: message.requestId,
-      payload
+      payload,
     });
   } catch (error) {
     figma.ui.postMessage({
       type: "mcp-error",
       requestId: message.requestId,
-      error: error instanceof Error ? error.message : String(error)
+      error: error instanceof Error ? error.message : String(error),
     });
   }
+}
+
+figma.ui.onmessage = (message: unknown) => {
+  void handleUiMessage(message);
 };
 
 async function runCommand(command: string, payload: unknown) {
@@ -65,20 +103,20 @@ function getFileInfo() {
     currentPage: {
       id: figma.currentPage.id,
       name: figma.currentPage.name,
-      selectionCount: figma.currentPage.selection.length
-    }
+      selectionCount: figma.currentPage.selection.length,
+    },
   };
 }
 
 function getSelection(payload: unknown) {
-  const depth = readNumber(payload, "depth", 2);
+  const depth = readNumber(payload, "depth", DEPTH_DEFAULT, DEPTH_BOUNDS);
   const fileInfo = getFileInfo();
 
   return {
     fileKey: fileInfo.fileKey,
     rootName: fileInfo.rootName,
     currentPage: fileInfo.currentPage,
-    selection: figma.currentPage.selection.map((node) => serializeNode(node, depth))
+    selection: figma.currentPage.selection.map((node) => serializeNode(node, depth)),
   };
 }
 
@@ -89,7 +127,7 @@ async function exportSelection(payload: unknown) {
   }
 
   const format = readString(payload, "format", "SVG").toUpperCase();
-  const scale = readNumber(payload, "scale", 1);
+  const scale = readNumber(payload, "scale", SCALE_DEFAULT, SCALE_BOUNDS);
 
   if (format !== "SVG" && format !== "PNG") {
     throw new Error("format must be SVG or PNG.");
@@ -104,9 +142,9 @@ async function exportSelection(payload: unknown) {
               format: "PNG",
               constraint: {
                 type: "SCALE",
-                value: scale
-              }
-            }
+                value: scale,
+              },
+            },
       );
 
       return {
@@ -114,9 +152,9 @@ async function exportSelection(payload: unknown) {
         name: node.name,
         format,
         mimeType: format === "SVG" ? "image/svg+xml" : "image/png",
-        base64: bytesToBase64(bytes)
+        base64: figma.base64Encode(bytes),
       };
-    })
+    }),
   );
 
   return { exports };
@@ -128,7 +166,7 @@ function serializeNode(node: SceneNode, depth: number): SerializedNode {
     name: node.name,
     type: node.type,
     visible: "visible" in node ? node.visible : undefined,
-    locked: "locked" in node ? node.locked : undefined
+    locked: "locked" in node ? node.locked : undefined,
   };
 
   if ("x" in node) serialized.x = round(node.x);
@@ -139,8 +177,10 @@ function serializeNode(node: SceneNode, depth: number): SerializedNode {
   if ("strokes" in node) serialized.strokes = serializePaints(node.strokes);
   if ("effects" in node) serialized.effects = node.effects;
   if ("layoutMode" in node) serialized.layoutMode = node.layoutMode;
-  if ("primaryAxisSizingMode" in node) serialized.primaryAxisSizingMode = node.primaryAxisSizingMode;
-  if ("counterAxisSizingMode" in node) serialized.counterAxisSizingMode = node.counterAxisSizingMode;
+  if ("primaryAxisSizingMode" in node)
+    serialized.primaryAxisSizingMode = node.primaryAxisSizingMode;
+  if ("counterAxisSizingMode" in node)
+    serialized.counterAxisSizingMode = node.counterAxisSizingMode;
 
   if (depth > 0 && "children" in node) {
     serialized.children = node.children.map((child) => serializeNode(child, depth - 1));
@@ -161,37 +201,57 @@ function serializePaints(paints: readonly Paint[] | PluginAPI["mixed"]) {
         color: {
           r: round(paint.color.r * 255),
           g: round(paint.color.g * 255),
-          b: round(paint.color.b * 255)
-        }
+          b: round(paint.color.b * 255),
+        },
       };
     }
 
     return {
       type: paint.type,
       visible: paint.visible,
-      opacity: paint.opacity
+      opacity: paint.opacity,
     };
   });
 }
 
-function readNumber(payload: unknown, key: string, fallback: number) {
-  if (!payload || typeof payload !== "object") return fallback;
+function readNumber(
+  payload: unknown,
+  key: string,
+  fallback: number,
+  options: NumberValidationOptions,
+) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return fallback;
+  }
+  if (!Object.prototype.hasOwnProperty.call(payload, key)) {
+    return fallback;
+  }
+
   const value = (payload as Record<string, unknown>)[key];
-  return typeof value === "number" ? value : fallback;
+  if (value === undefined) return fallback;
+
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(formatNumberRangeError(key, options));
+  }
+  if (options.integer && !Number.isInteger(value)) {
+    throw new Error(formatNumberRangeError(key, options));
+  }
+  if (value < options.min || value > options.max) {
+    throw new Error(formatNumberRangeError(key, options));
+  }
+
+  return value;
+}
+
+function formatNumberRangeError(key: string, options: NumberValidationOptions) {
+  const kind = options.integer ? "an integer" : "a finite number";
+  return `${key} must be ${kind} between ${String(options.min)} and ${String(options.max)}.`;
 }
 
 function readString(payload: unknown, key: string, fallback: string) {
   if (!payload || typeof payload !== "object") return fallback;
   const value = (payload as Record<string, unknown>)[key];
   return typeof value === "string" ? value : fallback;
-}
-
-function bytesToBase64(bytes: Uint8Array) {
-  let binary = "";
-  bytes.forEach((byte) => {
-    binary += String.fromCharCode(byte);
-  });
-  return btoa(binary);
 }
 
 function round(value: number) {

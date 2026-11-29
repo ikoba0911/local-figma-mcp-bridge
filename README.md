@@ -59,6 +59,11 @@ Before using this with non-public design files, make sure you have permission fr
 - The MCP server does not currently authenticate WebSocket clients. Run it only on a trusted machine and keep the host bound to `localhost` unless you have added your own authentication and transport protections.
 - Do not commit real exported Figma assets, `.env` files, access tokens, logs, or generated scratch output.
 
+## Prerequisites
+
+- Node.js >= 22 (with npm)
+- Figma Desktop (required to import local development plugins from a manifest)
+
 ## Setup
 
 ```bash
@@ -72,13 +77,20 @@ npm run build
 2. Choose `Plugins > Development > Import plugin from manifest...`.
 3. Select `packages/figma-plugin/dist/manifest.json`.
 4. Run `Local Figma MCP Bridge`.
-5. The plugin UI will connect automatically when the local MCP server is running.
+5. The plugin UI will connect automatically once the local MCP server is running.
 
-If the UI shows `Disconnected`, start the local MCP server and wait for the plugin to reconnect:
+### Troubleshooting `Disconnected` Status
+
+Stdio MCP clients (such as Codex or Claude Desktop) normally launch `packages/mcp-server/dist/index.js` automatically, which starts the WebSocket bridge on `localhost:8787`.
+
+- If the plugin UI shows `Disconnected`, verify that your MCP client is running and configured with this server, then wait for the plugin to reconnect (or click `Reconnect`).
+- Only start the server manually when running or testing it standalone without an MCP client:
 
 ```bash
 npm run dev:mcp
 ```
+
+> **Note:** Do not run `npm run dev:mcp` while an MCP client is already running this server. Both processes bind to port `8787` by default, which causes a port conflict (`EADDRINUSE`).
 
 ## MCP Client Configuration
 
@@ -89,9 +101,7 @@ Any MCP client that supports stdio servers can use this bridge. Add the built MC
   "mcpServers": {
     "local-figma": {
       "command": "node",
-      "args": [
-        "/absolute/path/to/packages/mcp-server/dist/index.js"
-      ],
+      "args": ["/absolute/path/to/packages/mcp-server/dist/index.js"],
       "env": {
         "FIGMA_BRIDGE_PORT": "8787"
       }
@@ -100,17 +110,36 @@ Any MCP client that supports stdio servers can use this bridge. Add the built MC
 }
 ```
 
-Optional environment variables:
+### Environment Variables And Port Configuration
+
+Optional MCP server environment variables:
 
 - `FIGMA_BRIDGE_HOST`: WebSocket host. Defaults to `localhost`.
 - `FIGMA_BRIDGE_PORT`: WebSocket port. Defaults to `8787`.
 
+> **Important:** The Figma plugin currently connects to hardcoded `ws://localhost:8787` in `packages/figma-plugin/src/ui.ts` and only permits `http://localhost:8787` and `ws://localhost:8787` in `packages/figma-plugin/src/manifest.json`. Changing `FIGMA_BRIDGE_HOST` or `FIGMA_BRIDGE_PORT` on the MCP server alone will leave the plugin permanently `Disconnected`.
+
+If you need to use a custom host or port:
+
+1. Update `bridgeUrl` in `packages/figma-plugin/src/ui.ts` to `ws://<host>:<port>`.
+2. Update `networkAccess.devAllowedDomains` in `packages/figma-plugin/src/manifest.json` to include `http://<host>:<port>` and `ws://<host>:<port>`.
+3. Rebuild the plugin with `npm run build:figma` (or `npm run build`).
+4. Restart the plugin in Figma Desktop (or re-import `packages/figma-plugin/dist/manifest.json` if manifest network permissions changed).
+5. Set matching `FIGMA_BRIDGE_HOST` and/or `FIGMA_BRIDGE_PORT` values in your MCP client configuration (or environment when running `npm run dev:mcp`).
+
 ## MCP Tools
 
-- `figma_status`: Check whether the Figma plugin is connected.
+- `figma_status`: Check whether the local Figma plugin bridge is connected and return the WebSocket URL, connection status, and last seen timestamp.
+  - Parameters: none.
 - `figma_file_info`: Get basic information about the open Figma file and current page.
-- `figma_get_selection`: Return a JSON summary of the currently selected Figma nodes. The optional `depth` parameter is capped at `5`.
-- `figma_export_selection`: Export the current Figma selection as base64-encoded `SVG` or `PNG`.
+  - Parameters: none.
+- `figma_get_selection`: Return a JSON summary of the currently selected Figma nodes.
+  - Parameters:
+    - `depth` (optional, integer `0`–`5`, default: `2`): Maximum child node traversal depth.
+- `figma_export_selection`: Export the current Figma selection as base64-encoded `SVG` or `PNG` (requires at least one selected node in Figma).
+  - Parameters:
+    - `format` (optional, `"SVG"` | `"PNG"`, default: `"SVG"`): Export image format.
+    - `scale` (optional, number `0.1`–`4`, default: `1`): Export scale multiplier (applied to `PNG` exports).
 
 ## Figma Manifest Network Access
 
@@ -120,10 +149,7 @@ The plugin manifest uses:
 {
   "networkAccess": {
     "allowedDomains": ["none"],
-    "devAllowedDomains": [
-      "http://localhost:8787",
-      "ws://localhost:8787"
-    ]
+    "devAllowedDomains": ["http://localhost:8787", "ws://localhost:8787"]
   }
 }
 ```

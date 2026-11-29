@@ -1,0 +1,355 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import net from "node:net";
+import { dirname, join } from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import WebSocket from "ws";
+
+const testDir = dirname(fileURLToPath(import.meta.url));
+const serverEntryPath = join(testDir, "..", "packages", "mcp-server", "dist", "index.js");
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const address = srv.address();
+      if (!address || typeof address === "string") {
+        srv.close(() => reject(new Error("Failed to allocate an ephemeral TCP port.")));
+        return;
+      }
+      const { port } = address;
+      srv.close((err) => {
+        if (err) reject(err);
+        else resolve(port);
+      });
+    });
+  });
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function connectPluginSocket(url, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError;
+
+  while (Date.now() < deadline) {
+    try {
+      const socket = await new Promise((resolve, reject) => {
+        const ws = new WebSocket(url);
+        const onOpen = () => {
+          ws.off("error", onError);
+          resolve(ws);
+        };
+        const onError = (err) => {
+          ws.off("open", onOpen);
+          reject(err);
+        };
+        ws.once("open", onOpen);
+        ws.once("error", onError);
+      });
+      return socket;
+    } catch (error) {
+      lastError = error;
+      await wait(50);
+    }
+  }
+
+  throw lastError ?? new Error(`Timed out connecting to ${url}`);
+}
+
+class McpServerHarness {
+  constructor(child, port) {
+    this.child = child;
+    this.port = port;
+    this.wsUrl = `ws://127.0.0.1:${port}`;
+    this.nextId = 1;
+    this.buffer = "";
+    this.pending = new Map();
+    this.stderr = "";
+    this.sockets = new Set();
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      this.buffer += chunk;
+      let newlineIndex;
+      while ((newlineIndex = this.buffer.indexOf("\n")) !== -1) {
+        const line = this.buffer.slice(0, newlineIndex).replace(/\r$/, "");
+        this.buffer = this.buffer.slice(newlineIndex + 1);
+        if (!line.trim()) continue;
+
+        const message = JSON.parse(line);
+        if (message.id !== undefined && this.pending.has(message.id)) {
+          const { resolve, timer } = this.pending.get(message.id);
+          clearTimeout(timer);
+          this.pending.delete(message.id);
+          resolve(message);
+        }
+      }
+    });
+
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      this.stderr += chunk;
+    });
+
+    child.on("exit", (code, signal) => {
+      for (const [id, entry] of this.pending.entries()) {
+        clearTimeout(entry.timer);
+        entry.reject(
+          new Error(
+            `MCP server exited before responding to request ${id} (code=${code}, signal=${signal}). stderr: ${this.stderr}`,
+          ),
+        );
+      }
+      this.pending.clear();
+    });
+  }
+
+  static async start() {
+    const port = await getFreePort();
+    const child = spawn(process.execPath, [serverEntryPath], {
+      env: {
+        ...process.env,
+        FIGMA_BRIDGE_HOST: "127.0.0.1",
+        FIGMA_BRIDGE_PORT: String(port),
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const harness = new McpServerHarness(child, port);
+    const initResponse = await harness.request("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "baseline-test-client", version: "0.1.0" },
+    });
+    assert.ok(
+      initResponse.result,
+      `Expected initialize result, got: ${JSON.stringify(initResponse)}`,
+    );
+    harness.notify("notifications/initialized");
+    harness.initResult = initResponse.result;
+    return harness;
+  }
+
+  request(method, params, timeoutMs = 5000) {
+    const id = this.nextId++;
+    const payload = { jsonrpc: "2.0", id, method, ...(params !== undefined ? { params } : {}) };
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`Timed out waiting for JSON-RPC response to ${method} (id=${id}).`));
+      }, timeoutMs);
+
+      this.pending.set(id, { resolve, reject, timer });
+      this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+    });
+  }
+
+  notify(method, params) {
+    const payload = { jsonrpc: "2.0", method, ...(params !== undefined ? { params } : {}) };
+    this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  async callTool(name, args = {}) {
+    return this.request("tools/call", { name, arguments: args });
+  }
+
+  async connectPlugin() {
+    const ws = await connectPluginSocket(this.wsUrl);
+    this.sockets.add(ws);
+    ws.on("close", () => this.sockets.delete(ws));
+    return ws;
+  }
+
+  async close() {
+    for (const ws of this.sockets) {
+      ws.terminate();
+    }
+    this.sockets.clear();
+
+    if (this.child.exitCode === null && this.child.signalCode === null) {
+      const exited = new Promise((resolve) => this.child.once("exit", resolve));
+      this.child.kill("SIGTERM");
+      await Promise.race([
+        exited,
+        wait(2000).then(() => {
+          if (this.child.exitCode === null && this.child.signalCode === null) {
+            this.child.kill("SIGKILL");
+          }
+        }),
+      ]);
+    }
+  }
+}
+
+function parseToolJson(response) {
+  assert.ok(response.result, `Expected tool result, got: ${JSON.stringify(response)}`);
+  assert.notEqual(
+    response.result.isError,
+    true,
+    `Unexpected tool error: ${JSON.stringify(response.result)}`,
+  );
+  return JSON.parse(response.result.content[0].text);
+}
+
+describe("MCP server WebSocket bridge integration", () => {
+  const activeHarnesses = [];
+
+  afterEach(async () => {
+    while (activeHarnesses.length > 0) {
+      await activeHarnesses.pop().close();
+    }
+  });
+
+  async function startServer() {
+    const harness = await McpServerHarness.start();
+    activeHarnesses.push(harness);
+    return harness;
+  }
+
+  it("initializes and exposes the expected Figma bridge tools", async () => {
+    const server = await startServer();
+
+    assert.equal(server.initResult.serverInfo?.name, "local-figma-mcp-bridge");
+
+    const listResponse = await server.request("tools/list");
+    const toolNames = listResponse.result.tools.map((tool) => tool.name).sort();
+    assert.deepEqual(toolNames, [
+      "figma_export_selection",
+      "figma_file_info",
+      "figma_get_selection",
+      "figma_status",
+    ]);
+  });
+
+  it("tracks plugin WebSocket connection status in figma_status and rejects commands while disconnected", async () => {
+    const server = await startServer();
+
+    const initialStatus = parseToolJson(await server.callTool("figma_status"));
+    assert.equal(initialStatus.websocket, server.wsUrl);
+    assert.equal(initialStatus.connected, false);
+    assert.equal(initialStatus.lastPluginSeenAt, undefined);
+
+    const disconnectedCall = await server.callTool("figma_file_info");
+    assert.equal(disconnectedCall.result?.isError, true);
+    assert.match(disconnectedCall.result.content[0].text, /not connected/i);
+
+    const plugin = await server.connectPlugin();
+    const connectedStatus = parseToolJson(await server.callTool("figma_status"));
+    assert.equal(connectedStatus.connected, true);
+    assert.equal(typeof connectedStatus.lastPluginSeenAt, "string");
+    assert.ok(!Number.isNaN(Date.parse(connectedStatus.lastPluginSeenAt)));
+
+    const closed = new Promise((resolve) => plugin.once("close", resolve));
+    plugin.close();
+    await closed;
+    await wait(50);
+
+    const afterDisconnectStatus = parseToolJson(await server.callTool("figma_status"));
+    assert.equal(afterDisconnectStatus.connected, false);
+    assert.equal(afterDisconnectStatus.lastPluginSeenAt, connectedStatus.lastPluginSeenAt);
+  });
+
+  it("correlates concurrent out-of-order bridge responses and applies tool defaults", async () => {
+    const server = await startServer();
+    const plugin = await server.connectPlugin();
+
+    const receivedCommands = [];
+    let resolveBothReceived;
+    const bothReceived = new Promise((resolve) => {
+      resolveBothReceived = resolve;
+    });
+
+    plugin.on("message", (raw) => {
+      const request = JSON.parse(raw.toString());
+      receivedCommands.push(request);
+      if (receivedCommands.length === 2) {
+        resolveBothReceived();
+      }
+    });
+
+    const selectionCall = server.callTool("figma_get_selection", {});
+    const exportCall = server.callTool("figma_export_selection", { format: "PNG", scale: 2 });
+
+    await bothReceived;
+
+    const firstReq = receivedCommands[0];
+    const secondReq = receivedCommands[1];
+    assert.equal(firstReq.type, "command");
+    assert.equal(firstReq.command, "getSelection");
+    assert.deepEqual(firstReq.payload, { depth: 2 });
+    assert.equal(secondReq.type, "command");
+    assert.equal(secondReq.command, "exportSelection");
+    assert.deepEqual(secondReq.payload, { format: "PNG", scale: 2 });
+
+    // Reply out of order (second request before first) to verify ID-based correlation
+    plugin.send(
+      JSON.stringify({
+        id: secondReq.id,
+        type: "result",
+        payload: { exports: [{ id: "1:2", format: "PNG", base64: "iVBORw==" }] },
+      }),
+    );
+    plugin.send(
+      JSON.stringify({
+        id: firstReq.id,
+        type: "result",
+        payload: { rootName: "Product UI", selection: [{ id: "1:2", name: "Header" }] },
+      }),
+    );
+
+    const [selectionRes, exportRes] = await Promise.all([selectionCall, exportCall]);
+    assert.deepEqual(parseToolJson(selectionRes), {
+      rootName: "Product UI",
+      selection: [{ id: "1:2", name: "Header" }],
+    });
+    assert.deepEqual(parseToolJson(exportRes), {
+      exports: [{ id: "1:2", format: "PNG", base64: "iVBORw==" }],
+    });
+  });
+
+  it("ignores malformed or unknown plugin frames and surfaces plugin error responses", async () => {
+    const server = await startServer();
+    const plugin = await server.connectPlugin();
+
+    plugin.on("message", (raw) => {
+      const request = JSON.parse(raw.toString());
+      // Send malformed JSON and an unknown response ID before the real error response
+      plugin.send("{not-valid-json");
+      plugin.send(JSON.stringify({ id: "non-existent-id", type: "result", payload: { ok: true } }));
+      plugin.send(
+        JSON.stringify({
+          id: request.id,
+          type: "error",
+          error: "Select at least one node in Figma before exporting.",
+        }),
+      );
+    });
+
+    const response = await server.callTool("figma_export_selection", {});
+    assert.equal(response.result?.isError, true);
+    assert.match(response.result.content[0].text, /Select at least one node/);
+  });
+
+  it("rejects invalid tool arguments via schema validation", async () => {
+    const server = await startServer();
+
+    const invalidDepth = await server.callTool("figma_get_selection", { depth: 99 });
+    assert.ok(
+      invalidDepth.error || invalidDepth.result?.isError,
+      "Out-of-range depth must fail validation",
+    );
+
+    const invalidFormat = await server.callTool("figma_export_selection", { format: "JPEG" });
+    assert.ok(
+      invalidFormat.error || invalidFormat.result?.isError,
+      "Unsupported format must fail validation",
+    );
+  });
+});

@@ -1,16 +1,16 @@
-type BridgeRequest = {
+interface BridgeRequest {
   id: string;
   type: "command";
   command: string;
   payload?: unknown;
-};
+}
 
-type MainResponse = {
+interface MainResponse {
   type: "mcp-result" | "mcp-error";
   requestId: string;
   payload?: unknown;
   error?: string;
-};
+}
 
 type ConnectionState = "connected" | "disconnected" | "reconnecting";
 
@@ -21,23 +21,31 @@ const MAX_RECONNECT_DELAY_MS = 5000;
 const CONNECTION_UI: Record<ConnectionState, { status: string; hint: string }> = {
   connected: {
     status: "Connected",
-    hint: "Connected to the local MCP server."
+    hint: "Connected to the local MCP server.",
   },
   disconnected: {
     status: "Disconnected",
-    hint: "Waiting for the local MCP server."
+    hint: "Waiting for the local MCP server.",
   },
   reconnecting: {
     status: "Reconnecting",
-    hint: "Reconnecting to the local MCP server..."
-  }
+    hint: "Reconnecting to the local MCP server...",
+  },
 };
 
-const statusEl = document.getElementById("status")!;
-const dotEl = document.getElementById("dot")!;
-const urlEl = document.getElementById("url")!;
-const hintEl = document.getElementById("hint")!;
-const reconnectButton = document.getElementById("reconnect")!;
+function requireElement(id: string): HTMLElement {
+  const element = document.getElementById(id);
+  if (!element) {
+    throw new Error(`Missing required UI element: #${id}`);
+  }
+  return element;
+}
+
+const statusEl = requireElement("status");
+const dotEl = requireElement("dot");
+const urlEl = requireElement("url");
+const hintEl = requireElement("hint");
+const reconnectButton = requireElement("reconnect");
 
 let socket: WebSocket | undefined;
 let reconnectTimer: number | undefined;
@@ -55,17 +63,21 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 function parseBridgeRequest(data: unknown): BridgeRequest | null {
-  if (typeof data !== "string") return null;
+  if (typeof data !== "string") {
+    return null;
+  }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(data);
-  } catch (error) {
+  } catch (error: unknown) {
     console.warn("Ignored malformed WebSocket message", error);
     return null;
   }
 
-  if (!isRecord(parsed) || parsed.type !== "command") return null;
+  if (!isRecord(parsed) || parsed.type !== "command") {
+    return null;
+  }
   if (!isNonEmptyString(parsed.id) || !isNonEmptyString(parsed.command)) {
     console.warn("Ignored WebSocket command missing id or command");
     return null;
@@ -75,25 +87,31 @@ function parseBridgeRequest(data: unknown): BridgeRequest | null {
     id: parsed.id,
     type: "command",
     command: parsed.command,
-    payload: parsed.payload
+    payload: parsed.payload,
   };
 }
 
 function parseMainResponse(data: unknown): MainResponse | null {
-  if (!isRecord(data)) return null;
+  if (!isRecord(data)) {
+    return null;
+  }
 
   const pluginMessage = data.pluginMessage;
-  if (!isRecord(pluginMessage)) return null;
+  if (!isRecord(pluginMessage)) {
+    return null;
+  }
   if (pluginMessage.type !== "mcp-result" && pluginMessage.type !== "mcp-error") {
     return null;
   }
-  if (!isNonEmptyString(pluginMessage.requestId)) return null;
+  if (!isNonEmptyString(pluginMessage.requestId)) {
+    return null;
+  }
 
   return {
     type: pluginMessage.type,
     requestId: pluginMessage.requestId,
     payload: pluginMessage.payload,
-    error: typeof pluginMessage.error === "string" ? pluginMessage.error : undefined
+    error: typeof pluginMessage.error === "string" ? pluginMessage.error : undefined,
   };
 }
 
@@ -107,7 +125,9 @@ function setConnectionState(state: ConnectionState) {
 
 function scheduleReconnect() {
   setConnectionState("reconnecting");
-  if (reconnectTimer !== undefined) return;
+  if (reconnectTimer !== undefined) {
+    return;
+  }
 
   reconnectTimer = window.setTimeout(() => {
     reconnectTimer = undefined;
@@ -118,7 +138,9 @@ function scheduleReconnect() {
 }
 
 function clearReconnectTimer() {
-  if (reconnectTimer === undefined) return;
+  if (reconnectTimer === undefined) {
+    return;
+  }
 
   window.clearTimeout(reconnectTimer);
   reconnectTimer = undefined;
@@ -138,31 +160,41 @@ function connect(initialState: ConnectionState = "disconnected") {
   socket = currentSocket;
 
   currentSocket.addEventListener("open", () => {
-    if (socket !== currentSocket) return;
+    if (socket !== currentSocket) {
+      return;
+    }
 
     reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
     setConnectionState("connected");
   });
 
   currentSocket.addEventListener("close", () => {
-    if (socket !== currentSocket) return;
+    if (socket !== currentSocket) {
+      return;
+    }
 
     pendingRequests.clear();
     scheduleReconnect();
   });
 
   currentSocket.addEventListener("error", () => {
-    if (socket !== currentSocket) return;
+    if (socket !== currentSocket) {
+      return;
+    }
 
     pendingRequests.clear();
     setConnectionState("disconnected");
   });
 
-  currentSocket.addEventListener("message", (event) => {
-    if (socket !== currentSocket) return;
+  currentSocket.addEventListener("message", (event: MessageEvent<unknown>) => {
+    if (socket !== currentSocket) {
+      return;
+    }
 
     const request = parseBridgeRequest(event.data);
-    if (!request) return;
+    if (!request) {
+      return;
+    }
 
     pendingRequests.set(request.id, request);
     parent.postMessage(
@@ -171,32 +203,38 @@ function connect(initialState: ConnectionState = "disconnected") {
           type: "mcp-command",
           requestId: request.id,
           command: request.command,
-          payload: request.payload
-        }
+          payload: request.payload,
+        },
       },
-      "*"
+      "*",
     );
   });
 }
 
-window.onmessage = (event) => {
+window.onmessage = (event: MessageEvent<unknown>) => {
   const message = parseMainResponse(event.data);
-  if (!message) return;
+  if (!message) {
+    return;
+  }
 
   const request = pendingRequests.get(message.requestId);
-  if (!request) return;
+  if (!request) {
+    return;
+  }
 
   pendingRequests.delete(message.requestId);
 
-  if (socket?.readyState !== WebSocket.OPEN) return;
+  if (socket?.readyState !== WebSocket.OPEN) {
+    return;
+  }
 
   socket.send(
     JSON.stringify({
       id: message.requestId,
       type: message.type === "mcp-error" ? "error" : "result",
       payload: message.payload,
-      error: message.error
-    })
+      error: message.error,
+    }),
   );
 };
 
