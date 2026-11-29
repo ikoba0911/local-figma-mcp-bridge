@@ -32,7 +32,7 @@
   ],
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@figma/plugin-typings": "^1.103.0",
+    "@figma/plugin-typings": "^1.143.0",
     "eslint": "^10.16.0",
     "eslint-config-prettier": "^10.1.9",
     "globals": "^17.14.0",
