@@ -1,0 +1,64 @@
+name: Bug report
+description: Report something that is not working as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security vulnerabilities here. Use [private vulnerability reporting](https://github.com/ikoba0911/local-figma-mcp-bridge/security/advisories/new) instead.
+        Do not paste confidential Figma content or credentials into this issue.
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: macOS 15.1
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node.js version
+      placeholder: v22.11.0
+    validations:
+      required: true
+  - type: input
+    id: mcp-client
+    attributes:
+      label: MCP client
+      description: Name and version of the MCP client you use.
+      placeholder: Claude Desktop 0.14
+    validations:
+      required: true
+  - type: input
+    id: figma
+    attributes:
+      label: Figma Desktop version
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant output from the MCP server or the Figma plugin console. Remove sensitive data first.
+      render: shell
