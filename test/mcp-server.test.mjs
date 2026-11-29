@@ -33,14 +33,14 @@ function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function connectPluginSocket(url, timeoutMs = 3000) {
+async function connectPluginSocket(url, wsOptions = undefined, timeoutMs = 3000) {
   const deadline = Date.now() + timeoutMs;
   let lastError;
 
   while (Date.now() < deadline) {
     try {
       const socket = await new Promise((resolve, reject) => {
-        const ws = new WebSocket(url);
+        const ws = new WebSocket(url, wsOptions);
         const onOpen = () => {
           ws.off("error", onError);
           resolve(ws);
@@ -60,6 +60,56 @@ async function connectPluginSocket(url, timeoutMs = 3000) {
   }
 
   throw lastError ?? new Error(`Timed out connecting to ${url}`);
+}
+
+function expectWebSocketRejection(url, wsOptions = undefined) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, wsOptions);
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    ws.once("unexpected-response", (_req, res) => {
+      res.resume();
+      ws.terminate();
+      finish({ statusCode: res.statusCode });
+    });
+    ws.once("open", () => {
+      ws.terminate();
+      if (!settled) {
+        settled = true;
+        reject(new Error(`Expected WebSocket connection to ${url} to be rejected, but it opened.`));
+      }
+    });
+    ws.once("error", (err) => {
+      finish({ error: err });
+    });
+  });
+}
+
+function spawnServerProcess(envOverrides = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [serverEntryPath], {
+      env: {
+        ...process.env,
+        ...envOverrides,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+
+    child.once("exit", (code, signal) => {
+      resolve({ code, signal, stderr });
+    });
+  });
 }
 
 class McpServerHarness {
@@ -110,13 +160,14 @@ class McpServerHarness {
     });
   }
 
-  static async start() {
+  static async start(envOverrides = {}) {
     const port = await getFreePort();
     const child = spawn(process.execPath, [serverEntryPath], {
       env: {
         ...process.env,
         FIGMA_BRIDGE_HOST: "127.0.0.1",
         FIGMA_BRIDGE_PORT: String(port),
+        ...envOverrides,
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -160,8 +211,8 @@ class McpServerHarness {
     return this.request("tools/call", { name, arguments: args });
   }
 
-  async connectPlugin() {
-    const ws = await connectPluginSocket(this.wsUrl);
+  async connectPlugin(urlSuffix = "", wsOptions = undefined) {
+    const ws = await connectPluginSocket(`${this.wsUrl}${urlSuffix}`, wsOptions);
     this.sockets.add(ws);
     ws.on("close", () => this.sockets.delete(ws));
     return ws;
@@ -351,5 +402,100 @@ describe("MCP server WebSocket bridge integration", () => {
       invalidFormat.error || invalidFormat.result?.isError,
       "Unsupported format must fail validation",
     );
+  });
+});
+
+describe("MCP server WebSocket security guards", () => {
+  const activeHarnesses = [];
+
+  afterEach(async () => {
+    while (activeHarnesses.length > 0) {
+      await activeHarnesses.pop().close();
+    }
+  });
+
+  async function startServer(envOverrides = {}) {
+    const harness = await McpServerHarness.start(envOverrides);
+    activeHarnesses.push(harness);
+    return harness;
+  }
+
+  it("rejects web Origins and allows Origin: null or absent Origin", async () => {
+    const server = await startServer();
+
+    for (const disallowedOrigin of [
+      "http://evil.example",
+      "https://evil.example",
+      "chrome-extension://abcdefghijklmnop",
+    ]) {
+      const rejection = await expectWebSocketRejection(server.wsUrl, {
+        headers: { Origin: disallowedOrigin },
+      });
+      assert.equal(rejection.statusCode, 403, `Expected 403 for Origin ${disallowedOrigin}`);
+    }
+
+    const nullOriginSocket = await server.connectPlugin("", { headers: { Origin: "null" } });
+    assert.equal(nullOriginSocket.readyState, WebSocket.OPEN);
+    nullOriginSocket.close();
+
+    const noOriginSocket = await server.connectPlugin();
+    assert.equal(noOriginSocket.readyState, WebSocket.OPEN);
+    noOriginSocket.close();
+  });
+
+  it("enforces FIGMA_BRIDGE_TOKEN when set and accepts matching ?token= query parameter", async () => {
+    const token = "super-secret-bridge-token-123";
+    const server = await startServer({ FIGMA_BRIDGE_TOKEN: token });
+
+    const missingToken = await expectWebSocketRejection(server.wsUrl);
+    assert.equal(missingToken.statusCode, 401);
+
+    const wrongLengthToken = await expectWebSocketRejection(`${server.wsUrl}?token=short`);
+    assert.equal(wrongLengthToken.statusCode, 401);
+
+    const wrongSameLengthToken = await expectWebSocketRejection(
+      `${server.wsUrl}?token=${"x".repeat(token.length)}`,
+    );
+    assert.equal(wrongSameLengthToken.statusCode, 401);
+
+    const validSocket = await server.connectPlugin(`?token=${encodeURIComponent(token)}`, {
+      headers: { Origin: "null" },
+    });
+    assert.equal(validSocket.readyState, WebSocket.OPEN);
+
+    const status = parseToolJson(await server.callTool("figma_status"));
+    assert.equal(status.connected, true);
+    validSocket.close();
+  });
+
+  it("fails fast when FIGMA_BRIDGE_TOKEN is set to an empty string", async () => {
+    const port = await getFreePort();
+    const result = await spawnServerProcess({
+      FIGMA_BRIDGE_HOST: "127.0.0.1",
+      FIGMA_BRIDGE_PORT: String(port),
+      FIGMA_BRIDGE_TOKEN: "",
+    });
+
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /FIGMA_BRIDGE_TOKEN/i);
+  });
+
+  it("refuses non-loopback FIGMA_BRIDGE_HOST by default and warns when opted in", async () => {
+    const port = await getFreePort();
+    const refused = await spawnServerProcess({
+      FIGMA_BRIDGE_HOST: "0.0.0.0",
+      FIGMA_BRIDGE_PORT: String(port),
+    });
+
+    assert.notEqual(refused.code, 0);
+    assert.match(refused.stderr, /non-loopback/i);
+    assert.match(refused.stderr, /FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1/);
+
+    const optedIn = await startServer({
+      FIGMA_BRIDGE_HOST: "0.0.0.0",
+      FIGMA_BRIDGE_ALLOW_NON_LOOPBACK: "1",
+    });
+    assert.match(optedIn.stderr, /WARNING:/);
+    assert.match(optedIn.stderr, /FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1/);
   });
 });

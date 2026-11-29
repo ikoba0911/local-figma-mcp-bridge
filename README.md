@@ -56,7 +56,8 @@ Before using this with non-public design files, make sure you have permission fr
 - The bridge is designed for local development. Do not expose `FIGMA_BRIDGE_HOST` or port `8787` to a public network.
 - Treat any MCP client connected to this bridge as able to request selected Figma node metadata and exports.
 - This project does not provide write tools. It is intended for inspection and export of the current selection only.
-- The MCP server does not currently authenticate WebSocket clients. Run it only on a trusted machine and keep the host bound to `localhost` unless you have added your own authentication and transport protections.
+- The MCP server rejects browser `Origin` headers (allowing only absent `Origin` or `Origin: null` from the Figma plugin iframe) and refuses non-loopback `FIGMA_BRIDGE_HOST` values unless `FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1` is set.
+- WebSocket clients are unauthenticated unless `FIGMA_BRIDGE_TOKEN` is set (plugin UI token configuration is a follow-up). Run the bridge only on a trusted machine and keep the host bound to `localhost`.
 - Do not commit real exported Figma assets, `.env` files, access tokens, logs, or generated scratch output.
 
 ## Prerequisites
@@ -114,8 +115,10 @@ Any MCP client that supports stdio servers can use this bridge. Add the built MC
 
 Optional MCP server environment variables:
 
-- `FIGMA_BRIDGE_HOST`: WebSocket host. Defaults to `localhost`.
+- `FIGMA_BRIDGE_HOST`: WebSocket host. Defaults to `localhost`. Non-loopback hosts (anything other than `127.0.0.1`, `::1`, `localhost`) are refused unless `FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1` is set.
 - `FIGMA_BRIDGE_PORT`: WebSocket port. Defaults to `8787`.
+- `FIGMA_BRIDGE_TOKEN`: Optional shared secret required as a `?token=<value>` WebSocket query parameter when set.
+- `FIGMA_BRIDGE_ALLOW_NON_LOOPBACK`: Set to `1` to allow binding `FIGMA_BRIDGE_HOST` to a non-loopback address (prints a warning on `stderr`).
 
 > **Important:** The Figma plugin currently connects to hardcoded `ws://localhost:8787` in `packages/figma-plugin/src/ui.ts` and only permits `http://localhost:8787` and `ws://localhost:8787` in `packages/figma-plugin/src/manifest.json`. Changing `FIGMA_BRIDGE_HOST` or `FIGMA_BRIDGE_PORT` on the MCP server alone will leave the plugin permanently `Disconnected`.
 
