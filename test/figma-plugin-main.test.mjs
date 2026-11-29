@@ -176,11 +176,34 @@ describe("Figma plugin main bundle behavior", () => {
     assert.equal(depthOne.payload.selection[0].children[0].fills, "mixed");
     assert.equal(depthOne.payload.selection[0].children[0].children, undefined);
 
-    // Non-numeric depth falls back to default depth 2
-    const defaultDepth = await sendCommand("getSelection", { depth: "invalid" }, "req-d-default");
-    assert.equal(defaultDepth.payload.selection[0].children[0].children.length, 1);
-    assert.equal(defaultDepth.payload.selection[0].children[0].children[0].id, "3:1");
-    assert.equal(defaultDepth.payload.selection[0].children[0].children[0].x, 1.23);
+    // Omitted or undefined depth falls back to default depth 2
+    for (const [label, payload] of [
+      ["omitted", {}],
+      ["undefined", { depth: undefined }]
+    ]) {
+      const defaultDepth = await sendCommand("getSelection", payload, `req-d-default-${label}`);
+      assert.equal(defaultDepth.type, "mcp-result");
+      assert.equal(defaultDepth.payload.selection[0].children[0].children.length, 1);
+      assert.equal(defaultDepth.payload.selection[0].children[0].children[0].id, "3:1");
+      assert.equal(defaultDepth.payload.selection[0].children[0].children[0].x, 1.23);
+    }
+
+    // Invalid depth values return a validation error
+    for (const [label, invalidDepth] of [
+      ["string", "invalid"],
+      ["nan", Number.NaN],
+      ["float", 1.5],
+      ["negative", -1],
+      ["too-large", 6]
+    ]) {
+      const invalidRes = await sendCommand(
+        "getSelection",
+        { depth: invalidDepth },
+        `req-d-invalid-${label}`
+      );
+      assert.equal(invalidRes.type, "mcp-error");
+      assert.equal(invalidRes.error, "depth must be an integer between 0 and 5.");
+    }
   });
 
   it("exports SVG and PNG selections as base64 and validates selection/format errors", async () => {
