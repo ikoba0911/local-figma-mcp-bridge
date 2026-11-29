@@ -24,6 +24,25 @@ type SerializedNode = {
   children?: SerializedNode[];
 };
 
+type NumberValidationOptions = {
+  min: number;
+  max: number;
+  integer?: boolean;
+};
+
+const DEPTH_DEFAULT = 2;
+const DEPTH_BOUNDS: NumberValidationOptions = {
+  min: 0,
+  max: 5,
+  integer: true
+};
+
+const SCALE_DEFAULT = 1;
+const SCALE_BOUNDS: NumberValidationOptions = {
+  min: 0.1,
+  max: 4
+};
+
 figma.showUI(__html__, { width: 320, height: 140, themeColors: true });
 
 figma.ui.onmessage = async (message: CommandMessage) => {
@@ -71,7 +90,7 @@ function getFileInfo() {
 }
 
 function getSelection(payload: unknown) {
-  const depth = readNumber(payload, "depth", 2);
+  const depth = readNumber(payload, "depth", DEPTH_DEFAULT, DEPTH_BOUNDS);
   const fileInfo = getFileInfo();
 
   return {
@@ -89,7 +108,7 @@ async function exportSelection(payload: unknown) {
   }
 
   const format = readString(payload, "format", "SVG").toUpperCase();
-  const scale = readNumber(payload, "scale", 1);
+  const scale = readNumber(payload, "scale", SCALE_DEFAULT, SCALE_BOUNDS);
 
   if (format !== "SVG" && format !== "PNG") {
     throw new Error("format must be SVG or PNG.");
@@ -114,7 +133,7 @@ async function exportSelection(payload: unknown) {
         name: node.name,
         format,
         mimeType: format === "SVG" ? "image/svg+xml" : "image/png",
-        base64: bytesToBase64(bytes)
+        base64: figma.base64Encode(bytes)
       };
     })
   );
@@ -174,24 +193,44 @@ function serializePaints(paints: readonly Paint[] | PluginAPI["mixed"]) {
   });
 }
 
-function readNumber(payload: unknown, key: string, fallback: number) {
-  if (!payload || typeof payload !== "object") return fallback;
+function readNumber(
+  payload: unknown,
+  key: string,
+  fallback: number,
+  options: NumberValidationOptions
+) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return fallback;
+  }
+  if (!Object.prototype.hasOwnProperty.call(payload, key)) {
+    return fallback;
+  }
+
   const value = (payload as Record<string, unknown>)[key];
-  return typeof value === "number" ? value : fallback;
+  if (value === undefined) return fallback;
+
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(formatNumberRangeError(key, options));
+  }
+  if (options.integer && !Number.isInteger(value)) {
+    throw new Error(formatNumberRangeError(key, options));
+  }
+  if (value < options.min || value > options.max) {
+    throw new Error(formatNumberRangeError(key, options));
+  }
+
+  return value;
+}
+
+function formatNumberRangeError(key: string, options: NumberValidationOptions) {
+  const kind = options.integer ? "an integer" : "a finite number";
+  return `${key} must be ${kind} between ${options.min} and ${options.max}.`;
 }
 
 function readString(payload: unknown, key: string, fallback: string) {
   if (!payload || typeof payload !== "object") return fallback;
   const value = (payload as Record<string, unknown>)[key];
   return typeof value === "string" ? value : fallback;
-}
-
-function bytesToBase64(bytes: Uint8Array) {
-  let binary = "";
-  bytes.forEach((byte) => {
-    binary += String.fromCharCode(byte);
-  });
-  return btoa(binary);
 }
 
 function round(value: number) {

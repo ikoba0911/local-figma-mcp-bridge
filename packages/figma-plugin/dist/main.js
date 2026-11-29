@@ -1,6 +1,17 @@
 "use strict";
 (() => {
   // src/main.ts
+  var DEPTH_DEFAULT = 2;
+  var DEPTH_BOUNDS = {
+    min: 0,
+    max: 5,
+    integer: true
+  };
+  var SCALE_DEFAULT = 1;
+  var SCALE_BOUNDS = {
+    min: 0.1,
+    max: 4
+  };
   figma.showUI(__html__, { width: 320, height: 140, themeColors: true });
   figma.ui.onmessage = async (message) => {
     if (message.type !== "mcp-command") return;
@@ -43,7 +54,7 @@
     };
   }
   function getSelection(payload) {
-    const depth = readNumber(payload, "depth", 2);
+    const depth = readNumber(payload, "depth", DEPTH_DEFAULT, DEPTH_BOUNDS);
     const fileInfo = getFileInfo();
     return {
       fileKey: fileInfo.fileKey,
@@ -58,7 +69,7 @@
       throw new Error("Select at least one node in Figma before exporting.");
     }
     const format = readString(payload, "format", "SVG").toUpperCase();
-    const scale = readNumber(payload, "scale", 1);
+    const scale = readNumber(payload, "scale", SCALE_DEFAULT, SCALE_BOUNDS);
     if (format !== "SVG" && format !== "PNG") {
       throw new Error("format must be SVG or PNG.");
     }
@@ -78,7 +89,7 @@
           name: node.name,
           format,
           mimeType: format === "SVG" ? "image/svg+xml" : "image/png",
-          base64: bytesToBase64(bytes)
+          base64: figma.base64Encode(bytes)
         };
       })
     );
@@ -129,22 +140,34 @@
       };
     });
   }
-  function readNumber(payload, key, fallback) {
-    if (!payload || typeof payload !== "object") return fallback;
+  function readNumber(payload, key, fallback, options) {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return fallback;
+    }
+    if (!Object.prototype.hasOwnProperty.call(payload, key)) {
+      return fallback;
+    }
     const value = payload[key];
-    return typeof value === "number" ? value : fallback;
+    if (value === void 0) return fallback;
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      throw new Error(formatNumberRangeError(key, options));
+    }
+    if (options.integer && !Number.isInteger(value)) {
+      throw new Error(formatNumberRangeError(key, options));
+    }
+    if (value < options.min || value > options.max) {
+      throw new Error(formatNumberRangeError(key, options));
+    }
+    return value;
+  }
+  function formatNumberRangeError(key, options) {
+    const kind = options.integer ? "an integer" : "a finite number";
+    return `${key} must be ${kind} between ${options.min} and ${options.max}.`;
   }
   function readString(payload, key, fallback) {
     if (!payload || typeof payload !== "object") return fallback;
     const value = payload[key];
     return typeof value === "string" ? value : fallback;
-  }
-  function bytesToBase64(bytes) {
-    let binary = "";
-    bytes.forEach((byte) => {
-      binary += String.fromCharCode(byte);
-    });
-    return btoa(binary);
   }
   function round(value) {
     return Math.round(value * 100) / 100;
