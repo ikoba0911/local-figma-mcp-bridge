@@ -61,7 +61,7 @@ Before using this with non-public design files, make sure you have permission fr
 
 ## Prerequisites
 
-- Node.js >= 20 (with npm)
+- Node.js >= 22 (with npm)
 - Figma Desktop (required to import local development plugins from a manifest)
 
 ## Setup

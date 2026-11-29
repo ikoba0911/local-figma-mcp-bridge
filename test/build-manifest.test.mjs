@@ -74,7 +74,7 @@ describe("build artifacts and Figma plugin manifest invariants", () => {
 
   it("declares supported Node.js engine and repository metadata in root package.json", async () => {
     const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8"));
-    assert.equal(pkg.engines?.node, ">=20");
+    assert.equal(pkg.engines?.node, ">=22");
     assert.equal(typeof pkg.scripts?.test, "string");
     assert.ok(pkg.scripts.test.length > 0);
     assert.equal(typeof pkg.repository?.url, "string");
