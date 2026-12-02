@@ -146,6 +146,12 @@ function spawnServerProcess(envOverrides = {}) {
       stdio: ["pipe", "pipe", "pipe"],
     });
 
+    let stdout = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+
     let stderr = "";
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
@@ -153,7 +159,7 @@ function spawnServerProcess(envOverrides = {}) {
     });
 
     child.once("exit", (code, signal) => {
-      resolve({ code, signal, stderr });
+      resolve({ code, signal, stdout, stderr });
     });
   });
 }
@@ -351,6 +357,110 @@ describe("MCP server WebSocket bridge integration", () => {
     const afterDisconnectStatus = parseToolJson(await server.callTool("figma_status"));
     assert.equal(afterDisconnectStatus.connected, false);
     assert.equal(afterDisconnectStatus.lastPluginSeenAt, connectedStatus.lastPluginSeenAt);
+  });
+
+  it("forwards figma_file_info to the connected plugin and returns the payload", async () => {
+    const server = await startServer();
+    const plugin = await server.connectPlugin();
+
+    plugin.once("message", (raw) => {
+      const request = JSON.parse(raw.toString());
+      assert.equal(request.type, "command");
+      assert.equal(request.command, "fileInfo");
+      assert.equal(request.payload, undefined);
+      plugin.send(
+        JSON.stringify({
+          id: request.id,
+          type: "result",
+          payload: {
+            fileName: "Design System",
+            currentPage: { id: "0:1", name: "Components" },
+          },
+        }),
+      );
+    });
+
+    const response = await server.callTool("figma_file_info");
+    assert.deepEqual(parseToolJson(response), {
+      fileName: "Design System",
+      currentPage: { id: "0:1", name: "Components" },
+    });
+  });
+
+  it("supersedes an older plugin connection, rejects its pending requests, and serves the replacement", async () => {
+    const server = await startServer();
+    const firstPlugin = await server.connectPlugin();
+
+    let firstCommandReceived;
+    const waitForFirstCommand = new Promise((resolve) => {
+      firstCommandReceived = resolve;
+    });
+    firstPlugin.once("message", (raw) => {
+      const request = JSON.parse(raw.toString());
+      firstCommandReceived(request);
+    });
+
+    const firstClosed = new Promise((resolve) => {
+      firstPlugin.once("close", (code, reason) => {
+        resolve({ code, reason: reason.toString() });
+      });
+    });
+
+    const inFlightCall = server.callTool("figma_file_info");
+    await waitForFirstCommand;
+
+    const secondPlugin = await server.connectPlugin();
+    const [closeDetails, rejectedResponse] = await Promise.all([firstClosed, inFlightCall]);
+
+    assert.equal(closeDetails.code, 1000);
+    assert.equal(closeDetails.reason, "Replaced by a newer plugin connection");
+    assert.equal(rejectedResponse.result?.isError, true);
+    assert.match(rejectedResponse.result.content[0].text, /replaced by a new connection/i);
+
+    secondPlugin.once("message", (raw) => {
+      const request = JSON.parse(raw.toString());
+      secondPlugin.send(
+        JSON.stringify({
+          id: request.id,
+          type: "result",
+          payload: { fileName: "Replacement File" },
+        }),
+      );
+    });
+
+    const replacementResponse = await server.callTool("figma_file_info");
+    assert.deepEqual(parseToolJson(replacementResponse), { fileName: "Replacement File" });
+
+    const status = parseToolJson(await server.callTool("figma_status"));
+    assert.equal(status.connected, true);
+  });
+
+  it("rejects in-flight requests with close details when the plugin disconnects mid-flight", async () => {
+    const server = await startServer();
+    const plugin = await server.connectPlugin();
+
+    let commandReceived;
+    const waitForCommand = new Promise((resolve) => {
+      commandReceived = resolve;
+    });
+    plugin.once("message", (raw) => {
+      commandReceived(JSON.parse(raw.toString()));
+    });
+
+    const inFlightCall = server.callTool("figma_get_selection", { depth: 1 });
+    await waitForCommand;
+
+    plugin.close(4001, "plugin-unloaded");
+
+    const response = await inFlightCall;
+    assert.equal(response.result?.isError, true);
+    assert.match(
+      response.result.content[0].text,
+      /disconnected before responding \(code 4001 \(plugin-unloaded\)\)/i,
+    );
+
+    const status = parseToolJson(await server.callTool("figma_status"));
+    assert.equal(status.connected, false);
   });
 
   it("correlates concurrent out-of-order bridge responses and applies tool defaults", async () => {
@@ -640,5 +750,18 @@ describe("MCP server WebSocket security guards", () => {
 
     assert.notEqual(result.code, 0);
     assert.match(result.stderr, /FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS/);
+  });
+
+  it("fails fast with clean stdout when FIGMA_BRIDGE_PORT is invalid", async () => {
+    for (const invalidPort of ["abc", "0", "65536", "-1", ""]) {
+      const result = await spawnServerProcess({
+        FIGMA_BRIDGE_HOST: "127.0.0.1",
+        FIGMA_BRIDGE_PORT: invalidPort,
+      });
+
+      assert.notEqual(result.code, 0, `Expected non-zero exit code for port "${invalidPort}"`);
+      assert.equal(result.stdout, "", `Expected clean stdout for port "${invalidPort}"`);
+      assert.match(result.stderr, /Invalid FIGMA_BRIDGE_PORT/);
+    }
   });
 });

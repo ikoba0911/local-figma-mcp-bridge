@@ -67,7 +67,7 @@ class MockInputElement extends MockElement {
   }
 }
 
-function createUiHarness() {
+function createUiHarness({ useFakeTimers = false } = {}) {
   const elements = new Map([
     ["status", new MockElement("status")],
     ["dot", new MockElement("dot")],
@@ -92,6 +92,7 @@ function createUiHarness() {
       this.url = url;
       this.readyState = MockWebSocket.CONNECTING;
       this.closed = false;
+      this.sent = [];
       this.listeners = new Map();
       socketInstances.push(this);
     }
@@ -113,13 +114,48 @@ function createUiHarness() {
       this.readyState = MockWebSocket.CLOSED;
     }
 
-    send() {}
+    send(data) {
+      this.sent.push(data);
+    }
   }
+
+  let nowMs = 0;
+  let nextTimerId = 1;
+  const scheduledTimers = new Map();
+
+  const advanceTimersBy = (ms) => {
+    const targetMs = nowMs + ms;
+    while (true) {
+      let nextEntry;
+      for (const entry of scheduledTimers.values()) {
+        if (entry.runAt <= targetMs && (!nextEntry || entry.runAt < nextEntry.runAt)) {
+          nextEntry = entry;
+        }
+      }
+      if (!nextEntry) {
+        break;
+      }
+      scheduledTimers.delete(nextEntry.id);
+      nowMs = nextEntry.runAt;
+      nextEntry.callback();
+    }
+    nowMs = targetMs;
+  };
 
   const windowObj = {
     onmessage: null,
-    setTimeout: globalThis.setTimeout.bind(globalThis),
-    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setTimeout: useFakeTimers
+      ? (callback, delay = 0) => {
+          const id = nextTimerId++;
+          scheduledTimers.set(id, { id, runAt: nowMs + delay, callback });
+          return id;
+        }
+      : globalThis.setTimeout.bind(globalThis),
+    clearTimeout: useFakeTimers
+      ? (id) => {
+          scheduledTimers.delete(id);
+        }
+      : globalThis.clearTimeout.bind(globalThis),
   };
 
   const context = vm.createContext({
@@ -147,7 +183,14 @@ function createUiHarness() {
 
   vm.runInContext(uiScriptSource, context, { filename: "figma-plugin/dist/ui.html#script" });
 
-  return { elements, postedToMain, socketInstances, consoleErrors, windowObj };
+  return {
+    elements,
+    postedToMain,
+    socketInstances,
+    consoleErrors,
+    windowObj,
+    advanceTimersBy,
+  };
 }
 
 describe("Figma plugin UI bundle behavior", () => {
@@ -284,5 +327,160 @@ describe("Figma plugin UI bundle behavior", () => {
       },
     });
     assert.equal(sendAttempts, 1);
+  });
+
+  it("forwards mcp-command to main and relays mcp-result and mcp-error back over WebSocket", () => {
+    const { postedToMain, socketInstances, windowObj } = createUiHarness({ useFakeTimers: true });
+
+    windowObj.onmessage({
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "" } },
+    });
+
+    const socket = socketInstances[0];
+    socket.readyState = 1;
+    socket.dispatch("open");
+
+    socket.dispatch("message", {
+      data: JSON.stringify({
+        id: "cmd-1",
+        type: "command",
+        command: "getSelection",
+        payload: { depth: 2 },
+      }),
+    });
+    socket.dispatch("message", {
+      data: JSON.stringify({
+        id: "cmd-2",
+        type: "command",
+        command: "exportSelection",
+        payload: { format: "PNG", scale: 1 },
+      }),
+    });
+
+    assert.deepEqual(postedToMain.slice(1), [
+      {
+        pluginMessage: {
+          type: "mcp-command",
+          requestId: "cmd-1",
+          command: "getSelection",
+          payload: { depth: 2 },
+        },
+      },
+      {
+        pluginMessage: {
+          type: "mcp-command",
+          requestId: "cmd-2",
+          command: "exportSelection",
+          payload: { format: "PNG", scale: 1 },
+        },
+      },
+    ]);
+
+    windowObj.onmessage({
+      data: {
+        pluginMessage: {
+          type: "mcp-result",
+          requestId: "cmd-1",
+          payload: { selection: [{ id: "1:2" }] },
+        },
+      },
+    });
+    windowObj.onmessage({
+      data: {
+        pluginMessage: {
+          type: "mcp-error",
+          requestId: "cmd-2",
+          error: "Nothing selected",
+        },
+      },
+    });
+    // Unknown or already-completed request IDs should be ignored.
+    windowObj.onmessage({
+      data: {
+        pluginMessage: {
+          type: "mcp-result",
+          requestId: "cmd-1",
+          payload: { duplicate: true },
+        },
+      },
+    });
+
+    assert.equal(socket.sent.length, 2);
+    assert.deepEqual(JSON.parse(socket.sent[0]), {
+      id: "cmd-1",
+      type: "result",
+      payload: { selection: [{ id: "1:2" }] },
+    });
+    assert.deepEqual(JSON.parse(socket.sent[1]), {
+      id: "cmd-2",
+      type: "error",
+      error: "Nothing selected",
+    });
+  });
+
+  it("falls back to connecting after startup token timeout when main does not respond", () => {
+    const { elements, socketInstances, advanceTimersBy } = createUiHarness({ useFakeTimers: true });
+
+    assert.equal(socketInstances.length, 0);
+    advanceTimersBy(149);
+    assert.equal(socketInstances.length, 0);
+
+    advanceTimersBy(1);
+    assert.equal(socketInstances.length, 1);
+    assert.equal(socketInstances[0].url, "ws://localhost:8787");
+    assert.equal(elements.get("status").textContent, "Disconnected");
+  });
+
+  it("handles error, close, and exponential backoff reconnect while ignoring stale sockets", () => {
+    const { elements, socketInstances, windowObj, advanceTimersBy } = createUiHarness({
+      useFakeTimers: true,
+    });
+
+    windowObj.onmessage({
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "" } },
+    });
+
+    const firstSocket = socketInstances[0];
+    firstSocket.readyState = 1;
+    firstSocket.dispatch("open");
+    assert.equal(elements.get("status").textContent, "Connected");
+    assert.equal(elements.get("dot").classList.contains("connected"), true);
+    assert.equal(elements.get("dot").classList.contains("reconnecting"), false);
+
+    firstSocket.dispatch("error");
+    assert.equal(elements.get("status").textContent, "Disconnected");
+    assert.equal(elements.get("dot").classList.contains("connected"), false);
+    assert.equal(elements.get("dot").classList.contains("reconnecting"), false);
+
+    firstSocket.dispatch("close");
+    assert.equal(elements.get("status").textContent, "Reconnecting");
+    assert.equal(elements.get("dot").classList.contains("reconnecting"), true);
+
+    // First reconnect fires after 500ms.
+    advanceTimersBy(499);
+    assert.equal(socketInstances.length, 1);
+    advanceTimersBy(1);
+    assert.equal(socketInstances.length, 2);
+    assert.equal(elements.get("status").textContent, "Reconnecting");
+
+    const secondSocket = socketInstances[1];
+    // Stale socket events must not mutate state or schedule extra reconnects.
+    firstSocket.dispatch("open");
+    firstSocket.dispatch("close");
+    assert.equal(elements.get("status").textContent, "Reconnecting");
+
+    // Second reconnect backs off to 1000ms.
+    secondSocket.dispatch("close");
+    advanceTimersBy(999);
+    assert.equal(socketInstances.length, 2);
+    advanceTimersBy(1);
+    assert.equal(socketInstances.length, 3);
+
+    const thirdSocket = socketInstances[2];
+    thirdSocket.readyState = 1;
+    thirdSocket.dispatch("open");
+    assert.equal(elements.get("status").textContent, "Connected");
+    assert.equal(elements.get("dot").classList.contains("connected"), true);
+    assert.equal(elements.get("dot").classList.contains("reconnecting"), false);
   });
 });
