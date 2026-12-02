@@ -330,6 +330,69 @@ describe("Figma plugin main bundle behavior", () => {
     );
     assert.equal(invalidFormatRes.type, "mcp-error");
     assert.match(invalidFormatRes.error, /SVG or PNG/);
+
+    for (const [label, invalidFormat] of [
+      ["number", 123],
+      ["null", null],
+      ["boolean", true],
+      ["object", { value: "SVG" }],
+    ]) {
+      const nonStringRes = await harness.sendCommand(
+        "exportSelection",
+        { format: invalidFormat },
+        `req-non-string-format-${label}`,
+      );
+      assert.equal(nonStringRes.type, "mcp-error");
+      assert.equal(nonStringRes.error, "format must be SVG or PNG.");
+    }
+  });
+
+  it("exports multiple selected nodes in exportSelection", async () => {
+    const firstSvg = new TextEncoder().encode("<svg id='1'></svg>");
+    const secondSvg = new TextEncoder().encode("<svg id='2'></svg>");
+    const harness = createPluginHarness({
+      currentPage: {
+        id: "0:1",
+        name: "Page 1",
+        selection: [
+          {
+            id: "6:1",
+            name: "First",
+            type: "FRAME",
+            async exportAsync() {
+              return firstSvg;
+            },
+          },
+          {
+            id: "6:2",
+            name: "Second",
+            type: "FRAME",
+            async exportAsync() {
+              return secondSvg;
+            },
+          },
+        ],
+      },
+    });
+
+    const multiRes = await harness.sendCommand("exportSelection", {}, "req-multi");
+    assert.equal(multiRes.type, "mcp-result");
+    assert.deepEqual(multiRes.payload.exports, [
+      {
+        id: "6:1",
+        name: "First",
+        format: "SVG",
+        mimeType: "image/svg+xml",
+        base64: Buffer.from(firstSvg).toString("base64"),
+      },
+      {
+        id: "6:2",
+        name: "Second",
+        format: "SVG",
+        mimeType: "image/svg+xml",
+        base64: Buffer.from(secondSvg).toString("base64"),
+      },
+    ]);
   });
 
   it("returns mcp-error for unknown commands", async () => {

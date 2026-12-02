@@ -374,14 +374,20 @@
     if ((socket == null ? void 0 : socket.readyState) !== WebSocket.OPEN) {
       return;
     }
-    socket.send(
-      JSON.stringify({
-        id: message.requestId,
-        type: message.type === "mcp-error" ? "error" : "result",
-        payload: message.payload,
-        error: message.error
-      })
-    );
+    try {
+      socket.send(
+        JSON.stringify({
+          id: message.requestId,
+          type: message.type === "mcp-error" ? "error" : "result",
+          payload: message.payload,
+          error: message.error
+        })
+      );
+    } catch (error) {
+      console.error("Failed to send WebSocket response:", error);
+      pendingRequests.clear();
+      setConnectionState("disconnected");
+    }
   };
   toggleTokenButton.addEventListener("click", () => {
     const isHidden = tokenInput.type === "password";

@@ -80,6 +80,7 @@ function createUiHarness() {
 
   const postedToMain = [];
   const socketInstances = [];
+  const consoleErrors = [];
 
   class MockWebSocket {
     static CONNECTING = 0;
@@ -99,6 +100,12 @@ function createUiHarness() {
       const list = this.listeners.get(event) ?? [];
       list.push(handler);
       this.listeners.set(event, list);
+    }
+
+    dispatch(event, eventObj = {}) {
+      for (const handler of this.listeners.get(event) ?? []) {
+        handler(eventObj);
+      }
     }
 
     close() {
@@ -129,13 +136,18 @@ function createUiHarness() {
         postedToMain.push(structuredClone(message));
       },
     },
-    console,
+    console: {
+      ...console,
+      error(...args) {
+        consoleErrors.push(args);
+      },
+    },
     encodeURIComponent,
   });
 
   vm.runInContext(uiScriptSource, context, { filename: "figma-plugin/dist/ui.html#script" });
 
-  return { elements, postedToMain, socketInstances, windowObj };
+  return { elements, postedToMain, socketInstances, consoleErrors, windowObj };
 }
 
 describe("Figma plugin UI bundle behavior", () => {
@@ -207,5 +219,70 @@ describe("Figma plugin UI bundle behavior", () => {
     assert.equal(socketInstances.length, 3);
     assert.equal(socketInstances[1].closed, true);
     assert.equal(socketInstances[2].url, "ws://localhost:8787");
+  });
+
+  it("handles synchronous socket.send failures without throwing and resets UI state", () => {
+    const { elements, postedToMain, socketInstances, consoleErrors, windowObj } = createUiHarness();
+
+    windowObj.onmessage({
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "" } },
+    });
+
+    const socket = socketInstances[0];
+    socket.readyState = 1;
+    socket.dispatch("open");
+    assert.equal(elements.get("status").textContent, "Connected");
+    assert.equal(elements.get("dot").classList.contains("connected"), true);
+
+    socket.dispatch("message", {
+      data: JSON.stringify({
+        id: "req-1",
+        type: "command",
+        command: "getFileInfo",
+      }),
+    });
+    socket.dispatch("message", {
+      data: JSON.stringify({
+        id: "req-2",
+        type: "command",
+        command: "getFileInfo",
+      }),
+    });
+    assert.equal(postedToMain.length, 3);
+
+    let sendAttempts = 0;
+    socket.send = () => {
+      sendAttempts += 1;
+      throw new Error("socket send failed");
+    };
+
+    assert.doesNotThrow(() => {
+      windowObj.onmessage({
+        data: {
+          pluginMessage: {
+            type: "mcp-result",
+            requestId: "req-1",
+            payload: { ok: true },
+          },
+        },
+      });
+    });
+
+    assert.equal(sendAttempts, 1);
+    assert.equal(consoleErrors.length, 1);
+    assert.equal(elements.get("status").textContent, "Disconnected");
+    assert.equal(elements.get("dot").classList.contains("connected"), false);
+
+    // Pending requests were cleared on send failure, so req-2 is ignored
+    windowObj.onmessage({
+      data: {
+        pluginMessage: {
+          type: "mcp-result",
+          requestId: "req-2",
+          payload: { ok: true },
+        },
+      },
+    });
+    assert.equal(sendAttempts, 1);
   });
 });
