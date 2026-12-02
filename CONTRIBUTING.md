@@ -26,6 +26,7 @@ Run all five checks before opening a pull request.
 - Use [Conventional Commits](https://www.conventionalcommits.org/) for commit messages and pull request titles.
   Titles are at most 72 characters, imperative, lowercase, and have no trailing period.
 - Fill in the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) and link the Issue with `Closes #<number>` or `Refs #<number>`.
+- `main` is a protected branch: all changes must go through a pull request with the `Verify (Node 22)` CI check passing and the branch up to date with `main`.
 
 ## Language
 
