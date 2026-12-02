@@ -90,6 +90,52 @@ function expectWebSocketRejection(url, wsOptions = undefined) {
   });
 }
 
+function connectSilentWebSocket(port) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: "127.0.0.1", port });
+    const key = Buffer.from("0123456789abcdef").toString("base64");
+    let buffer = "";
+
+    const cleanup = () => {
+      socket.off("error", onError);
+      socket.off("data", onData);
+    };
+    const onError = (err) => {
+      cleanup();
+      reject(err);
+    };
+    const onData = (chunk) => {
+      buffer += chunk.toString("latin1");
+      if (buffer.includes("\r\n\r\n")) {
+        cleanup();
+        if (!buffer.startsWith("HTTP/1.1 101 ")) {
+          socket.destroy();
+          reject(new Error(`Expected 101 Switching Protocols, got: ${buffer.split("\r\n")[0]}`));
+          return;
+        }
+        resolve(socket);
+      }
+    };
+
+    socket.on("error", onError);
+    socket.on("data", onData);
+    socket.on("connect", () => {
+      socket.write(
+        [
+          "GET / HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          `Sec-WebSocket-Key: ${key}`,
+          "Sec-WebSocket-Version: 13",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+    });
+  });
+}
+
 function spawnServerProcess(envOverrides = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [serverEntryPath], {
@@ -258,8 +304,8 @@ describe("MCP server WebSocket bridge integration", () => {
     }
   });
 
-  async function startServer() {
-    const harness = await McpServerHarness.start();
+  async function startServer(envOverrides = {}) {
+    const harness = await McpServerHarness.start(envOverrides);
     activeHarnesses.push(harness);
     return harness;
   }
@@ -403,6 +449,91 @@ describe("MCP server WebSocket bridge integration", () => {
       "Unsupported format must fail validation",
     );
   });
+
+  it("keeps healthy plugin connections alive via WebSocket ping/pong and refreshes lastPluginSeenAt", async () => {
+    const server = await startServer({ FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS: "80" });
+    const plugin = await server.connectPlugin();
+
+    const initialStatus = parseToolJson(await server.callTool("figma_status"));
+    assert.equal(initialStatus.connected, true);
+
+    let pingCount = 0;
+    let resolveEnoughPings;
+    const enoughPings = new Promise((resolve) => {
+      resolveEnoughPings = resolve;
+    });
+    plugin.on("ping", () => {
+      pingCount += 1;
+      if (pingCount >= 2) {
+        resolveEnoughPings();
+      }
+    });
+
+    await Promise.race([
+      enoughPings,
+      wait(2000).then(() => {
+        throw new Error(`Expected at least 2 WebSocket pings, got ${pingCount}`);
+      }),
+    ]);
+    // Allow the server's pong handler to update lastPluginSeenAt before querying status.
+    await wait(20);
+
+    const afterHeartbeatStatus = parseToolJson(await server.callTool("figma_status"));
+    assert.equal(afterHeartbeatStatus.connected, true);
+    assert.ok(
+      Date.parse(afterHeartbeatStatus.lastPluginSeenAt) >
+        Date.parse(initialStatus.lastPluginSeenAt),
+      `Expected lastPluginSeenAt (${afterHeartbeatStatus.lastPluginSeenAt}) to advance past ${initialStatus.lastPluginSeenAt}`,
+    );
+
+    plugin.once("message", (raw) => {
+      const request = JSON.parse(raw.toString());
+      plugin.send(
+        JSON.stringify({
+          id: request.id,
+          type: "result",
+          payload: { fileName: "Heartbeat Test" },
+        }),
+      );
+    });
+
+    const fileInfo = parseToolJson(await server.callTool("figma_file_info"));
+    assert.deepEqual(fileInfo, { fileName: "Heartbeat Test" });
+  });
+
+  it("terminates unresponsive plugin sockets on missed pong, rejects pending requests, and updates figma_status", async () => {
+    const server = await startServer({ FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS: "80" });
+    const silentSocket = await connectSilentWebSocket(server.port);
+
+    try {
+      await wait(20);
+      const connectedStatus = parseToolJson(await server.callTool("figma_status"));
+      assert.equal(connectedStatus.connected, true);
+
+      const socketClosed = new Promise((resolve) => {
+        silentSocket.once("close", resolve);
+      });
+
+      const pendingCall = server.callTool("figma_file_info");
+      const [fileInfoRes] = await Promise.all([
+        pendingCall,
+        Promise.race([
+          socketClosed,
+          wait(2000).then(() => {
+            throw new Error("Timed out waiting for unresponsive socket to be terminated");
+          }),
+        ]),
+      ]);
+
+      assert.equal(fileInfoRes.result?.isError, true);
+      assert.match(fileInfoRes.result.content[0].text, /heartbeat timed out/i);
+
+      const afterTimeoutStatus = parseToolJson(await server.callTool("figma_status"));
+      assert.equal(afterTimeoutStatus.connected, false);
+    } finally {
+      silentSocket.destroy();
+    }
+  });
 });
 
 describe("MCP server WebSocket security guards", () => {
@@ -497,5 +628,17 @@ describe("MCP server WebSocket security guards", () => {
     });
     assert.match(optedIn.stderr, /WARNING:/);
     assert.match(optedIn.stderr, /FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1/);
+  });
+
+  it("fails fast when FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS is invalid", async () => {
+    const port = await getFreePort();
+    const result = await spawnServerProcess({
+      FIGMA_BRIDGE_HOST: "127.0.0.1",
+      FIGMA_BRIDGE_PORT: String(port),
+      FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS: "0",
+    });
+
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS/);
   });
 });

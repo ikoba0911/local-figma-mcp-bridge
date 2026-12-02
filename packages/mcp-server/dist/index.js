@@ -7,6 +7,8 @@ const DEFAULT_BRIDGE_PORT = 8787;
 const MIN_PORT = 1;
 const MAX_PORT = 65535;
 const COMMAND_TIMEOUT_MS = 20_000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
+const MIN_HEARTBEAT_INTERVAL_MS = 1;
 // 16 MiB allows large base64-encoded SVG/PNG exports while bounding memory usage.
 const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
 const WS_CLOSE_NORMAL = 1000;
@@ -50,6 +52,28 @@ catch (error) {
     logError(formatError(error));
     process.exit(1);
 }
+function parseHeartbeatIntervalMs(rawInterval) {
+    if (rawInterval === undefined) {
+        return DEFAULT_HEARTBEAT_INTERVAL_MS;
+    }
+    const trimmed = rawInterval.trim();
+    if (!/^\d+$/.test(trimmed)) {
+        throw new Error(`Invalid FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS "${rawInterval}": expected a positive integer in milliseconds.`);
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < MIN_HEARTBEAT_INTERVAL_MS) {
+        throw new Error(`Invalid FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS "${rawInterval}": expected a positive integer in milliseconds.`);
+    }
+    return parsed;
+}
+let heartbeatIntervalMs;
+try {
+    heartbeatIntervalMs = parseHeartbeatIntervalMs(process.env.FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS);
+}
+catch (error) {
+    logError(formatError(error));
+    process.exit(1);
+}
 function isLoopbackHost(rawHost) {
     return LOOPBACK_HOSTS.has(rawHost.trim().toLowerCase());
 }
@@ -88,9 +112,27 @@ catch (error) {
     process.exit(1);
 }
 const pending = new Map();
+const heartbeatTimers = new Map();
 let pluginSocket;
 let lastPluginSeenAt;
 let shutdownPromise;
+function stopHeartbeat(socket) {
+    const timer = heartbeatTimers.get(socket);
+    if (timer !== undefined) {
+        clearInterval(timer);
+        heartbeatTimers.delete(socket);
+    }
+}
+function terminatePluginSocket(socket, reason) {
+    stopHeartbeat(socket);
+    if (pluginSocket === socket) {
+        pluginSocket = undefined;
+    }
+    rejectPendingRequests(reason, socket);
+    if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+        socket.terminate();
+    }
+}
 function rejectPendingRequests(reason, targetSocket) {
     for (const [id, entry] of Array.from(pending.entries())) {
         if (targetSocket !== undefined && entry.socket !== targetSocket) {
@@ -174,9 +216,39 @@ wss.on("connection", (socket) => {
     pluginSocket = socket;
     lastPluginSeenAt = new Date().toISOString();
     if (previousSocket && previousSocket !== socket) {
+        stopHeartbeat(previousSocket);
         rejectPendingRequests("Figma plugin connection was replaced by a new connection.", previousSocket);
         closeSupersededSocket(previousSocket);
     }
+    let isAlive = true;
+    socket.on("pong", () => {
+        isAlive = true;
+        if (pluginSocket === socket) {
+            lastPluginSeenAt = new Date().toISOString();
+        }
+    });
+    const heartbeatTimer = setInterval(() => {
+        if (shutdownPromise || pluginSocket !== socket || socket.readyState !== WebSocket.OPEN) {
+            stopHeartbeat(socket);
+            return;
+        }
+        if (!isAlive) {
+            logError("Plugin WebSocket heartbeat timed out; terminating stale connection.");
+            terminatePluginSocket(socket, "Figma plugin WebSocket heartbeat timed out.");
+            return;
+        }
+        isAlive = false;
+        try {
+            socket.ping();
+        }
+        catch (error) {
+            const message = formatError(error);
+            logError(`Failed to send WebSocket ping to plugin: ${message}`);
+            terminatePluginSocket(socket, `Figma plugin WebSocket ping failed: ${message}`);
+        }
+    }, heartbeatIntervalMs);
+    heartbeatTimer.unref();
+    heartbeatTimers.set(socket, heartbeatTimer);
     socket.on("message", (raw) => {
         let parsed;
         try {
@@ -187,6 +259,10 @@ wss.on("connection", (socket) => {
         }
         if (!parsed || typeof parsed !== "object") {
             return;
+        }
+        isAlive = true;
+        if (pluginSocket === socket) {
+            lastPluginSeenAt = new Date().toISOString();
         }
         const response = parsed;
         if ((response.type === "result" || response.type === "error") &&
@@ -207,15 +283,10 @@ wss.on("connection", (socket) => {
     socket.on("error", (error) => {
         const message = formatError(error);
         logError(`Plugin WebSocket error: ${message}`);
-        if (pluginSocket === socket) {
-            pluginSocket = undefined;
-        }
-        rejectPendingRequests(`Figma plugin WebSocket error: ${message}`, socket);
-        if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
-            socket.terminate();
-        }
+        terminatePluginSocket(socket, `Figma plugin WebSocket error: ${message}`);
     });
     socket.on("close", (code, reason) => {
+        stopHeartbeat(socket);
         if (pluginSocket === socket) {
             pluginSocket = undefined;
         }
@@ -320,6 +391,9 @@ function shutdown(reason) {
             logError(`Error closing MCP server: ${formatError(error)}`);
         }
         rejectPendingRequests(`MCP server shutting down (${reason}).`);
+        for (const socket of Array.from(heartbeatTimers.keys())) {
+            stopHeartbeat(socket);
+        }
         const activeSocket = pluginSocket;
         pluginSocket = undefined;
         for (const client of wss.clients) {
