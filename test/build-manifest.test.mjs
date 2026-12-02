@@ -46,8 +46,11 @@ describe("build artifacts and Figma plugin manifest invariants", () => {
     );
     const mainPath = join(figmaPluginRoot, "dist", manifest.main);
     const uiPath = join(figmaPluginRoot, "dist", manifest.ui);
+    const orphanedUiJsPath = join(figmaPluginRoot, "dist", "ui.js");
 
     const [mainStat, uiHtml] = await Promise.all([stat(mainPath), readFile(uiPath, "utf8")]);
+
+    await assert.rejects(stat(orphanedUiJsPath), { code: "ENOENT" });
 
     assert.ok(mainStat.isFile() && mainStat.size > 0, "dist/main.js must be non-empty");
     assert.ok(uiHtml.length > 0, "dist/ui.html must be non-empty");
