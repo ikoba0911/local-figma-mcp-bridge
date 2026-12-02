@@ -300,14 +300,20 @@ window.onmessage = (event: MessageEvent<unknown>) => {
     return;
   }
 
-  socket.send(
-    JSON.stringify({
-      id: message.requestId,
-      type: message.type === "mcp-error" ? "error" : "result",
-      payload: message.payload,
-      error: message.error,
-    }),
-  );
+  try {
+    socket.send(
+      JSON.stringify({
+        id: message.requestId,
+        type: message.type === "mcp-error" ? "error" : "result",
+        payload: message.payload,
+        error: message.error,
+      }),
+    );
+  } catch (error: unknown) {
+    console.error("Failed to send WebSocket response:", error);
+    pendingRequests.clear();
+    setConnectionState("disconnected");
+  }
 };
 
 toggleTokenButton.addEventListener("click", () => {

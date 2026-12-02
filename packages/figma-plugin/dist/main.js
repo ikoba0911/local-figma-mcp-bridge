@@ -141,7 +141,7 @@
     if (selection.length === 0) {
       throw new Error("Select at least one node in Figma before exporting.");
     }
-    const format = readString(payload, "format", "SVG").toUpperCase();
+    const format = readString(payload, "format", "SVG", "format must be SVG or PNG.").toUpperCase();
     const scale = readNumber(payload, "scale", SCALE_DEFAULT, SCALE_BOUNDS);
     if (format !== "SVG" && format !== "PNG") {
       throw new Error("format must be SVG or PNG.");
@@ -239,10 +239,21 @@
     const kind = options.integer ? "an integer" : "a finite number";
     return `${key} must be ${kind} between ${String(options.min)} and ${String(options.max)}.`;
   }
-  function readString(payload, key, fallback) {
-    if (!payload || typeof payload !== "object") return fallback;
+  function readString(payload, key, fallback, errorMessage = `${key} must be a string.`) {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return fallback;
+    }
+    if (!Object.prototype.hasOwnProperty.call(payload, key)) {
+      return fallback;
+    }
     const value = payload[key];
-    return typeof value === "string" ? value : fallback;
+    if (value === void 0) {
+      return fallback;
+    }
+    if (typeof value !== "string") {
+      throw new Error(errorMessage);
+    }
+    return value;
   }
   function round(value) {
     return Math.round(value * 100) / 100;
