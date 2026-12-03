@@ -12,6 +12,9 @@
     min: 0.1,
     max: 4
   };
+  var MAX_SERIALIZED_NODES = 500;
+  var MAX_EXPORT_NODES = 20;
+  var MAX_EXPORT_BASE64_BYTES = 10 * 1024 * 1024;
   var BRIDGE_TOKEN_STORAGE_KEY = "bridgeToken";
   figma.showUI(__html__, { width: 320, height: 220, themeColors: true });
   function isCommandMessage(message) {
@@ -129,11 +132,27 @@
   function getSelection(payload) {
     const depth = readNumber(payload, "depth", DEPTH_DEFAULT, DEPTH_BOUNDS);
     const fileInfo = getFileInfo();
+    const state = {
+      count: 0,
+      maxNodes: MAX_SERIALIZED_NODES,
+      truncated: false
+    };
+    const selection = [];
+    for (const node of figma.currentPage.selection) {
+      if (state.count >= state.maxNodes) {
+        state.truncated = true;
+        break;
+      }
+      selection.push(serializeNode(node, depth, state));
+    }
     return {
       fileKey: fileInfo.fileKey,
       rootName: fileInfo.rootName,
       currentPage: fileInfo.currentPage,
-      selection: figma.currentPage.selection.map((node) => serializeNode(node, depth))
+      selection,
+      truncated: state.truncated,
+      serializedNodeCount: state.count,
+      maxSerializedNodes: MAX_SERIALIZED_NODES
     };
   }
   async function exportSelection(payload) {
@@ -141,34 +160,54 @@
     if (selection.length === 0) {
       throw new Error("Select at least one node in Figma before exporting.");
     }
+    if (selection.length > MAX_EXPORT_NODES) {
+      throw new Error(
+        `Cannot export ${String(selection.length)} selected nodes at once (maximum is ${String(MAX_EXPORT_NODES)}). Select fewer nodes and try again.`
+      );
+    }
     const format = readString(payload, "format", "SVG", "format must be SVG or PNG.").toUpperCase();
     const scale = readNumber(payload, "scale", SCALE_DEFAULT, SCALE_BOUNDS);
     if (format !== "SVG" && format !== "PNG") {
       throw new Error("format must be SVG or PNG.");
     }
-    const exports = await Promise.all(
-      selection.map(async (node) => {
-        const bytes = await node.exportAsync(
-          format === "SVG" ? { format: "SVG" } : {
-            format: "PNG",
-            constraint: {
-              type: "SCALE",
-              value: scale
-            }
+    let totalBase64Bytes = 0;
+    const exports = [];
+    for (const node of selection) {
+      const bytes = await node.exportAsync(
+        format === "SVG" ? { format: "SVG" } : {
+          format: "PNG",
+          constraint: {
+            type: "SCALE",
+            value: scale
           }
-        );
-        return {
-          id: node.id,
-          name: node.name,
-          format,
-          mimeType: format === "SVG" ? "image/svg+xml" : "image/png",
-          base64: figma.base64Encode(bytes)
-        };
-      })
-    );
+        }
+      );
+      const estimatedBase64Bytes = Math.ceil(bytes.byteLength / 3) * 4;
+      if (totalBase64Bytes + estimatedBase64Bytes > MAX_EXPORT_BASE64_BYTES) {
+        throw new Error(formatExportSizeError(format, MAX_EXPORT_BASE64_BYTES));
+      }
+      const base64 = figma.base64Encode(bytes);
+      totalBase64Bytes += base64.length;
+      if (totalBase64Bytes > MAX_EXPORT_BASE64_BYTES) {
+        throw new Error(formatExportSizeError(format, MAX_EXPORT_BASE64_BYTES));
+      }
+      exports.push({
+        id: node.id,
+        name: node.name,
+        format,
+        mimeType: format === "SVG" ? "image/svg+xml" : "image/png",
+        base64
+      });
+    }
     return { exports };
   }
-  function serializeNode(node, depth) {
+  function formatExportSizeError(format, maxBytes) {
+    const maxMiB = String(Math.round(maxBytes / (1024 * 1024) * 10) / 10);
+    const hint = format === "PNG" ? "Select fewer nodes, lower the scale, or export as SVG." : "Select fewer or simpler nodes and try again.";
+    return `Exported payload exceeds the ${maxMiB} MiB base64 size limit. ${hint}`;
+  }
+  function serializeNode(node, depth, state) {
+    state.count += 1;
     const serialized = {
       id: node.id,
       name: node.name,
@@ -189,7 +228,17 @@
     if ("counterAxisSizingMode" in node)
       serialized.counterAxisSizingMode = node.counterAxisSizingMode;
     if (depth > 0 && "children" in node) {
-      serialized.children = node.children.map((child) => serializeNode(child, depth - 1));
+      const children = [];
+      for (const child of node.children) {
+        if (state.count >= state.maxNodes) {
+          state.truncated = true;
+          break;
+        }
+        children.push(serializeNode(child, depth - 1, state));
+      }
+      if (children.length > 0 || node.children.length === 0) {
+        serialized.children = children;
+      }
     }
     return serialized;
   }

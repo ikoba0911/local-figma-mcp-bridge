@@ -39,6 +39,12 @@ interface NumberValidationOptions {
   integer?: boolean;
 }
 
+interface TraversalState {
+  count: number;
+  maxNodes: number;
+  truncated: boolean;
+}
+
 const DEPTH_DEFAULT = 2;
 const DEPTH_BOUNDS: NumberValidationOptions = {
   min: 0,
@@ -51,6 +57,12 @@ const SCALE_BOUNDS: NumberValidationOptions = {
   min: 0.1,
   max: 4,
 };
+
+// Cap serialized nodes to prevent main-thread freezes and LLM context/WebSocket flooding.
+const MAX_SERIALIZED_NODES = 500;
+const MAX_EXPORT_NODES = 20;
+// Keep cumulative base64 output safely below the MCP server's 16 MiB WebSocket maxPayload.
+const MAX_EXPORT_BASE64_BYTES = 10 * 1024 * 1024;
 
 const BRIDGE_TOKEN_STORAGE_KEY = "bridgeToken";
 
@@ -195,12 +207,29 @@ function getFileInfo() {
 function getSelection(payload: unknown) {
   const depth = readNumber(payload, "depth", DEPTH_DEFAULT, DEPTH_BOUNDS);
   const fileInfo = getFileInfo();
+  const state: TraversalState = {
+    count: 0,
+    maxNodes: MAX_SERIALIZED_NODES,
+    truncated: false,
+  };
+  const selection: SerializedNode[] = [];
+
+  for (const node of figma.currentPage.selection) {
+    if (state.count >= state.maxNodes) {
+      state.truncated = true;
+      break;
+    }
+    selection.push(serializeNode(node, depth, state));
+  }
 
   return {
     fileKey: fileInfo.fileKey,
     rootName: fileInfo.rootName,
     currentPage: fileInfo.currentPage,
-    selection: figma.currentPage.selection.map((node) => serializeNode(node, depth)),
+    selection,
+    truncated: state.truncated,
+    serializedNodeCount: state.count,
+    maxSerializedNodes: MAX_SERIALIZED_NODES,
   };
 }
 
@@ -208,6 +237,11 @@ async function exportSelection(payload: unknown) {
   const selection = figma.currentPage.selection;
   if (selection.length === 0) {
     throw new Error("Select at least one node in Figma before exporting.");
+  }
+  if (selection.length > MAX_EXPORT_NODES) {
+    throw new Error(
+      `Cannot export ${String(selection.length)} selected nodes at once (maximum is ${String(MAX_EXPORT_NODES)}). Select fewer nodes and try again.`,
+    );
   }
 
   const format = readString(payload, "format", "SVG", "format must be SVG or PNG.").toUpperCase();
@@ -217,34 +251,57 @@ async function exportSelection(payload: unknown) {
     throw new Error("format must be SVG or PNG.");
   }
 
-  const exports = await Promise.all(
-    selection.map(async (node) => {
-      const bytes = await node.exportAsync(
-        format === "SVG"
-          ? { format: "SVG" }
-          : {
-              format: "PNG",
-              constraint: {
-                type: "SCALE",
-                value: scale,
-              },
-            },
-      );
+  let totalBase64Bytes = 0;
+  const exports = [];
 
-      return {
-        id: node.id,
-        name: node.name,
-        format,
-        mimeType: format === "SVG" ? "image/svg+xml" : "image/png",
-        base64: figma.base64Encode(bytes),
-      };
-    }),
-  );
+  // Export sequentially so oversized selections fail fast without buffering all nodes in memory.
+  for (const node of selection) {
+    const bytes = await node.exportAsync(
+      format === "SVG"
+        ? { format: "SVG" }
+        : {
+            format: "PNG",
+            constraint: {
+              type: "SCALE",
+              value: scale,
+            },
+          },
+    );
+
+    const estimatedBase64Bytes = Math.ceil(bytes.byteLength / 3) * 4;
+    if (totalBase64Bytes + estimatedBase64Bytes > MAX_EXPORT_BASE64_BYTES) {
+      throw new Error(formatExportSizeError(format, MAX_EXPORT_BASE64_BYTES));
+    }
+
+    const base64 = figma.base64Encode(bytes);
+    totalBase64Bytes += base64.length;
+    if (totalBase64Bytes > MAX_EXPORT_BASE64_BYTES) {
+      throw new Error(formatExportSizeError(format, MAX_EXPORT_BASE64_BYTES));
+    }
+
+    exports.push({
+      id: node.id,
+      name: node.name,
+      format,
+      mimeType: format === "SVG" ? "image/svg+xml" : "image/png",
+      base64,
+    });
+  }
 
   return { exports };
 }
 
-function serializeNode(node: SceneNode, depth: number): SerializedNode {
+function formatExportSizeError(format: string, maxBytes: number) {
+  const maxMiB = String(Math.round((maxBytes / (1024 * 1024)) * 10) / 10);
+  const hint =
+    format === "PNG"
+      ? "Select fewer nodes, lower the scale, or export as SVG."
+      : "Select fewer or simpler nodes and try again.";
+  return `Exported payload exceeds the ${maxMiB} MiB base64 size limit. ${hint}`;
+}
+
+function serializeNode(node: SceneNode, depth: number, state: TraversalState): SerializedNode {
+  state.count += 1;
   const serialized: SerializedNode = {
     id: node.id,
     name: node.name,
@@ -267,7 +324,17 @@ function serializeNode(node: SceneNode, depth: number): SerializedNode {
     serialized.counterAxisSizingMode = node.counterAxisSizingMode;
 
   if (depth > 0 && "children" in node) {
-    serialized.children = node.children.map((child) => serializeNode(child, depth - 1));
+    const children: SerializedNode[] = [];
+    for (const child of node.children) {
+      if (state.count >= state.maxNodes) {
+        state.truncated = true;
+        break;
+      }
+      children.push(serializeNode(child, depth - 1, state));
+    }
+    if (children.length > 0 || node.children.length === 0) {
+      serialized.children = children;
+    }
   }
 
   return serialized;
