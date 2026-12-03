@@ -96,7 +96,7 @@ function parseBridgeRequest(data: unknown): BridgeRequest | null {
     return null;
   }
 
-  if (!isRecord(parsed) || parsed.type !== "command") {
+  if (!isRecord(parsed) || parsed.type === "auth_ok" || parsed.type !== "command") {
     return null;
   }
   if (!isNonEmptyString(parsed.id) || !isNonEmptyString(parsed.command)) {
@@ -142,15 +142,6 @@ function parseMainMessage(data: unknown): MainMessage | null {
   };
 }
 
-function buildBridgeUrl(token: string): string {
-  const trimmed = token.trim();
-  if (trimmed.length === 0) {
-    return bridgeUrl;
-  }
-
-  return `${bridgeUrl}?token=${encodeURIComponent(trimmed)}`;
-}
-
 function setConnectionState(state: ConnectionState) {
   const { status, hint } = CONNECTION_UI[state];
   statusEl.textContent = status;
@@ -192,12 +183,29 @@ function connect(initialState: ConnectionState = "disconnected") {
   socket = undefined;
   previousSocket?.close();
 
-  const currentSocket = new WebSocket(buildBridgeUrl(currentToken));
+  const currentSocket = new WebSocket(bridgeUrl);
   socket = currentSocket;
 
   currentSocket.addEventListener("open", () => {
     if (socket !== currentSocket) {
       return;
+    }
+
+    if (currentToken.length > 0) {
+      try {
+        currentSocket.send(
+          JSON.stringify({
+            type: "auth",
+            token: currentToken,
+          }),
+        );
+      } catch (error: unknown) {
+        console.error("Failed to send WebSocket auth message:", error);
+        pendingRequests.clear();
+        setConnectionState("disconnected");
+        currentSocket.close();
+        return;
+      }
     }
 
     reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
