@@ -206,44 +206,82 @@
     const hint = format === "PNG" ? "Select fewer nodes, lower the scale, or export as SVG." : "Select fewer or simpler nodes and try again.";
     return `Exported payload exceeds the ${maxMiB} MiB base64 size limit. ${hint}`;
   }
+  function applyNodeMetadata(node, serialized) {
+    if ("visible" in node) {
+      serialized.visible = node.visible;
+    }
+    if ("locked" in node) {
+      serialized.locked = node.locked;
+    }
+    if ("x" in node) {
+      serialized.x = round(node.x);
+    }
+    if ("y" in node) {
+      serialized.y = round(node.y);
+    }
+    if ("width" in node) {
+      serialized.width = round(node.width);
+    }
+    if ("height" in node) {
+      serialized.height = round(node.height);
+    }
+  }
+  function applyNodeStyling(node, serialized) {
+    if ("fills" in node) {
+      serialized.fills = serializePaints(node.fills);
+    }
+    if ("strokes" in node) {
+      serialized.strokes = serializePaints(node.strokes);
+    }
+    if ("effects" in node) {
+      serialized.effects = node.effects;
+    }
+    if ("layoutMode" in node) {
+      serialized.layoutMode = node.layoutMode;
+    }
+    if ("primaryAxisSizingMode" in node) {
+      serialized.primaryAxisSizingMode = node.primaryAxisSizingMode;
+    }
+    if ("counterAxisSizingMode" in node) {
+      serialized.counterAxisSizingMode = node.counterAxisSizingMode;
+    }
+  }
+  function serializeChildren(node, depth, state) {
+    if (depth <= 0 || !("children" in node)) {
+      return void 0;
+    }
+    const children = [];
+    for (const child of node.children) {
+      if (state.count >= state.maxNodes) {
+        state.truncated = true;
+        break;
+      }
+      children.push(serializeNode(child, depth - 1, state));
+    }
+    if (children.length > 0 || node.children.length === 0) {
+      return children;
+    }
+    return void 0;
+  }
   function serializeNode(node, depth, state) {
     state.count += 1;
     const serialized = {
       id: node.id,
       name: node.name,
-      type: node.type,
-      visible: "visible" in node ? node.visible : void 0,
-      locked: "locked" in node ? node.locked : void 0
+      type: node.type
     };
-    if ("x" in node) serialized.x = round(node.x);
-    if ("y" in node) serialized.y = round(node.y);
-    if ("width" in node) serialized.width = round(node.width);
-    if ("height" in node) serialized.height = round(node.height);
-    if ("fills" in node) serialized.fills = serializePaints(node.fills);
-    if ("strokes" in node) serialized.strokes = serializePaints(node.strokes);
-    if ("effects" in node) serialized.effects = node.effects;
-    if ("layoutMode" in node) serialized.layoutMode = node.layoutMode;
-    if ("primaryAxisSizingMode" in node)
-      serialized.primaryAxisSizingMode = node.primaryAxisSizingMode;
-    if ("counterAxisSizingMode" in node)
-      serialized.counterAxisSizingMode = node.counterAxisSizingMode;
-    if (depth > 0 && "children" in node) {
-      const children = [];
-      for (const child of node.children) {
-        if (state.count >= state.maxNodes) {
-          state.truncated = true;
-          break;
-        }
-        children.push(serializeNode(child, depth - 1, state));
-      }
-      if (children.length > 0 || node.children.length === 0) {
-        serialized.children = children;
-      }
+    applyNodeMetadata(node, serialized);
+    applyNodeStyling(node, serialized);
+    const children = serializeChildren(node, depth, state);
+    if (children !== void 0) {
+      serialized.children = children;
     }
     return serialized;
   }
   function serializePaints(paints) {
-    if (paints === figma.mixed) return "mixed";
+    if (paints === figma.mixed) {
+      return "mixed";
+    }
     return paints.map((paint) => {
       if (paint.type === "SOLID") {
         return {
@@ -264,22 +302,24 @@
       };
     });
   }
-  function readNumber(payload, key, fallback, options) {
+  function readPayloadProperty(payload, key) {
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-      return fallback;
+      return void 0;
     }
     if (!Object.prototype.hasOwnProperty.call(payload, key)) {
+      return void 0;
+    }
+    return payload[key];
+  }
+  function readNumber(payload, key, fallback, options) {
+    const value = readPayloadProperty(payload, key);
+    if (value === void 0) {
       return fallback;
     }
-    const value = payload[key];
-    if (value === void 0) return fallback;
     if (typeof value !== "number" || !Number.isFinite(value)) {
       throw new Error(formatNumberRangeError(key, options));
     }
-    if (options.integer && !Number.isInteger(value)) {
-      throw new Error(formatNumberRangeError(key, options));
-    }
-    if (value < options.min || value > options.max) {
+    if (options.integer && !Number.isInteger(value) || value < options.min || value > options.max) {
       throw new Error(formatNumberRangeError(key, options));
     }
     return value;
@@ -289,13 +329,7 @@
     return `${key} must be ${kind} between ${String(options.min)} and ${String(options.max)}.`;
   }
   function readString(payload, key, fallback, errorMessage = `${key} must be a string.`) {
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-      return fallback;
-    }
-    if (!Object.prototype.hasOwnProperty.call(payload, key)) {
-      return fallback;
-    }
-    const value = payload[key];
+    const value = readPayloadProperty(payload, key);
     if (value === void 0) {
       return fallback;
     }

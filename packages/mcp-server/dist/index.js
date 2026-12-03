@@ -263,174 +263,222 @@ function sendAuthOk(socket) {
         logError(`Failed to send auth_ok to plugin: ${formatError(error)}`);
     }
 }
-wss.on("connection", (socket, request) => {
-    if (shutdownPromise) {
-        socket.terminate();
+function startHeartbeat(socket, getIsAlive, resetIsAlive) {
+    const heartbeatTimer = setInterval(() => {
+        if (shutdownPromise || pluginSocket !== socket || socket.readyState !== WebSocket.OPEN) {
+            stopHeartbeat(socket);
+            return;
+        }
+        if (!getIsAlive()) {
+            logError("Plugin WebSocket heartbeat timed out; terminating stale connection.");
+            terminatePluginSocket(socket, "Figma plugin WebSocket heartbeat timed out.");
+            return;
+        }
+        resetIsAlive();
+        try {
+            socket.ping();
+        }
+        catch (error) {
+            const message = formatError(error);
+            logError(`Failed to send WebSocket ping to plugin: ${message}`);
+            terminatePluginSocket(socket, `Figma plugin WebSocket ping failed: ${message}`);
+        }
+    }, heartbeatIntervalMs);
+    heartbeatTimer.unref();
+    heartbeatTimers.set(socket, heartbeatTimer);
+}
+function activatePluginSocket(socket, getIsAlive, resetIsAlive) {
+    const previousSocket = pluginSocket;
+    pluginSocket = socket;
+    lastPluginSeenAt = new Date().toISOString();
+    if (previousSocket && previousSocket !== socket) {
+        stopHeartbeat(previousSocket);
+        rejectPendingRequests("Figma plugin connection was replaced by a new connection.", previousSocket);
+        closeSupersededSocket(previousSocket);
+    }
+    startHeartbeat(socket, getIsAlive, resetIsAlive);
+}
+function authenticateSocketMessage(socket, raw, isBinary) {
+    if (isBinary) {
+        logError("Rejected WebSocket connection: expected JSON auth message.");
+        closeRejectedSocket(socket, "Authentication required");
+        return false;
+    }
+    let parsedAuth;
+    try {
+        parsedAuth = JSON.parse(rawDataToString(raw));
+    }
+    catch {
+        logError("Rejected WebSocket connection: malformed JSON auth message.");
+        closeRejectedSocket(socket, "Malformed auth message");
+        return false;
+    }
+    if (!parsedAuth || typeof parsedAuth !== "object") {
+        logError("Rejected WebSocket connection: invalid auth message payload.");
+        closeRejectedSocket(socket, "Invalid auth message");
+        return false;
+    }
+    const authMessage = parsedAuth;
+    if (authMessage.type !== "auth") {
+        logError("Rejected WebSocket connection: expected initial auth message.");
+        closeRejectedSocket(socket, "Authentication required");
+        return false;
+    }
+    if (typeof authMessage.token !== "string" ||
+        bridgeToken === undefined ||
+        !isTokenMatch(authMessage.token, bridgeToken)) {
+        logError("Rejected WebSocket connection with an invalid auth token.");
+        closeRejectedSocket(socket, "Invalid auth token");
+        return false;
+    }
+    return true;
+}
+function parseJsonObject(raw) {
+    let parsed;
+    try {
+        parsed = JSON.parse(rawDataToString(raw));
+    }
+    catch {
+        return undefined;
+    }
+    if (!parsed || typeof parsed !== "object") {
+        return undefined;
+    }
+    return parsed;
+}
+function handleAuthenticatedMessage(socket, raw, onActivity) {
+    const parsed = parseJsonObject(raw);
+    if (!parsed) {
         return;
     }
+    onActivity();
+    if (pluginSocket === socket) {
+        lastPluginSeenAt = new Date().toISOString();
+    }
+    const response = parsed;
+    if ((response.type !== "result" && response.type !== "error") ||
+        typeof response.id !== "string") {
+        return;
+    }
+    const entry = pending.get(response.id);
+    if (entry?.socket !== socket) {
+        return;
+    }
+    clearTimeout(entry.timeout);
+    pending.delete(response.id);
+    if (response.type === "error") {
+        entry.reject(new Error(response.error ?? "Figma plugin returned an error."));
+    }
+    else {
+        entry.resolve(response.payload);
+    }
+}
+function startAuthTimeout(socket, isSettled, markSettled) {
+    const timer = setTimeout(() => {
+        if (isSettled() || shutdownPromise) {
+            return;
+        }
+        markSettled();
+        logError("Rejected WebSocket connection: authentication timed out.");
+        closeRejectedSocket(socket, "Authentication timed out");
+    }, authTimeoutMs);
+    timer.unref();
+    return timer;
+}
+function handleSocketClose(socket, code, reason) {
+    stopHeartbeat(socket);
+    if (pluginSocket === socket) {
+        pluginSocket = undefined;
+    }
+    const closeReason = reason.length > 0 ? ` (${reason.toString()})` : "";
+    rejectPendingRequests(`Figma plugin disconnected before responding (code ${String(code)}${closeReason}).`, socket);
+}
+function isRequestPreAuthenticated(request) {
     const preAuthenticated = bridgeToken === undefined || authenticatedRequests.has(request);
     if (bridgeToken !== undefined && preAuthenticated) {
         logError('DEPRECATION WARNING: Authenticating via ?token= query parameter is deprecated and will be removed in a future release. Send an initial {"type":"auth","token":"..."} WebSocket message instead.');
     }
-    let isAuthenticated = preAuthenticated;
-    let authSettled = preAuthenticated;
-    let isAlive = true;
-    let authTimer;
-    const clearAuthTimer = () => {
-        if (authTimer !== undefined) {
-            clearTimeout(authTimer);
-            authTimer = undefined;
-        }
+    return preAuthenticated;
+}
+function clearSessionAuthTimer(session) {
+    if (session.authTimer !== undefined) {
+        clearTimeout(session.authTimer);
+        session.authTimer = undefined;
+    }
+}
+function activateSessionSocket(session) {
+    activatePluginSocket(session.socket, () => session.isAlive, () => {
+        session.isAlive = false;
+    });
+}
+function handleSessionMessage(session, raw, isBinary) {
+    if (session.isAuthenticated) {
+        handleAuthenticatedMessage(session.socket, raw, () => {
+            session.isAlive = true;
+        });
+        return;
+    }
+    if (session.authSettled) {
+        return;
+    }
+    session.authSettled = true;
+    clearSessionAuthTimer(session);
+    if (!authenticateSocketMessage(session.socket, raw, isBinary)) {
+        return;
+    }
+    if (shutdownPromise) {
+        session.socket.terminate();
+        return;
+    }
+    session.isAuthenticated = true;
+    activateSessionSocket(session);
+    sendAuthOk(session.socket);
+}
+function handlePluginConnection(socket, request) {
+    if (shutdownPromise) {
+        socket.terminate();
+        return;
+    }
+    const preAuthenticated = isRequestPreAuthenticated(request);
+    const session = {
+        socket,
+        isAuthenticated: preAuthenticated,
+        authSettled: preAuthenticated,
+        isAlive: true,
+        authTimer: undefined,
     };
-    const activateSocket = () => {
-        const previousSocket = pluginSocket;
-        pluginSocket = socket;
-        lastPluginSeenAt = new Date().toISOString();
-        if (previousSocket && previousSocket !== socket) {
-            stopHeartbeat(previousSocket);
-            rejectPendingRequests("Figma plugin connection was replaced by a new connection.", previousSocket);
-            closeSupersededSocket(previousSocket);
-        }
-        const heartbeatTimer = setInterval(() => {
-            if (shutdownPromise || pluginSocket !== socket || socket.readyState !== WebSocket.OPEN) {
-                stopHeartbeat(socket);
-                return;
-            }
-            if (!isAlive) {
-                logError("Plugin WebSocket heartbeat timed out; terminating stale connection.");
-                terminatePluginSocket(socket, "Figma plugin WebSocket heartbeat timed out.");
-                return;
-            }
-            isAlive = false;
-            try {
-                socket.ping();
-            }
-            catch (error) {
-                const message = formatError(error);
-                logError(`Failed to send WebSocket ping to plugin: ${message}`);
-                terminatePluginSocket(socket, `Figma plugin WebSocket ping failed: ${message}`);
-            }
-        }, heartbeatIntervalMs);
-        heartbeatTimer.unref();
-        heartbeatTimers.set(socket, heartbeatTimer);
-    };
-    if (isAuthenticated) {
-        activateSocket();
+    if (session.isAuthenticated) {
+        activateSessionSocket(session);
     }
     else {
-        authTimer = setTimeout(() => {
-            authTimer = undefined;
-            if (authSettled || shutdownPromise) {
-                return;
-            }
-            authSettled = true;
-            logError("Rejected WebSocket connection: authentication timed out.");
-            closeRejectedSocket(socket, "Authentication timed out");
-        }, authTimeoutMs);
-        authTimer.unref();
+        session.authTimer = startAuthTimeout(socket, () => session.authSettled, () => {
+            session.authTimer = undefined;
+            session.authSettled = true;
+        });
     }
     socket.on("pong", () => {
-        isAlive = true;
-        if (isAuthenticated && pluginSocket === socket) {
+        session.isAlive = true;
+        if (session.isAuthenticated && pluginSocket === socket) {
             lastPluginSeenAt = new Date().toISOString();
         }
     });
     socket.on("message", (raw, isBinary) => {
-        if (!isAuthenticated) {
-            if (authSettled) {
-                return;
-            }
-            authSettled = true;
-            clearAuthTimer();
-            if (isBinary) {
-                logError("Rejected WebSocket connection: expected JSON auth message.");
-                closeRejectedSocket(socket, "Authentication required");
-                return;
-            }
-            let parsedAuth;
-            try {
-                parsedAuth = JSON.parse(rawDataToString(raw));
-            }
-            catch {
-                logError("Rejected WebSocket connection: malformed JSON auth message.");
-                closeRejectedSocket(socket, "Malformed auth message");
-                return;
-            }
-            if (!parsedAuth || typeof parsedAuth !== "object") {
-                logError("Rejected WebSocket connection: invalid auth message payload.");
-                closeRejectedSocket(socket, "Invalid auth message");
-                return;
-            }
-            const authMessage = parsedAuth;
-            if (authMessage.type !== "auth") {
-                logError("Rejected WebSocket connection: expected initial auth message.");
-                closeRejectedSocket(socket, "Authentication required");
-                return;
-            }
-            if (typeof authMessage.token !== "string" ||
-                bridgeToken === undefined ||
-                !isTokenMatch(authMessage.token, bridgeToken)) {
-                logError("Rejected WebSocket connection with an invalid auth token.");
-                closeRejectedSocket(socket, "Invalid auth token");
-                return;
-            }
-            if (shutdownPromise) {
-                socket.terminate();
-                return;
-            }
-            isAuthenticated = true;
-            activateSocket();
-            sendAuthOk(socket);
-            return;
-        }
-        let parsed;
-        try {
-            parsed = JSON.parse(rawDataToString(raw));
-        }
-        catch {
-            return;
-        }
-        if (!parsed || typeof parsed !== "object") {
-            return;
-        }
-        isAlive = true;
-        if (pluginSocket === socket) {
-            lastPluginSeenAt = new Date().toISOString();
-        }
-        const response = parsed;
-        if ((response.type === "result" || response.type === "error") &&
-            typeof response.id === "string") {
-            const entry = pending.get(response.id);
-            if (entry?.socket !== socket)
-                return;
-            clearTimeout(entry.timeout);
-            pending.delete(response.id);
-            if (response.type === "error") {
-                entry.reject(new Error(response.error ?? "Figma plugin returned an error."));
-            }
-            else {
-                entry.resolve(response.payload);
-            }
-        }
+        handleSessionMessage(session, raw, isBinary);
     });
     socket.on("error", (error) => {
-        clearAuthTimer();
-        authSettled = true;
+        clearSessionAuthTimer(session);
+        session.authSettled = true;
         const message = formatError(error);
         logError(`Plugin WebSocket error: ${message}`);
         terminatePluginSocket(socket, `Figma plugin WebSocket error: ${message}`);
     });
     socket.on("close", (code, reason) => {
-        clearAuthTimer();
-        authSettled = true;
-        stopHeartbeat(socket);
-        if (pluginSocket === socket) {
-            pluginSocket = undefined;
-        }
-        const closeReason = reason.length > 0 ? ` (${reason.toString()})` : "";
-        rejectPendingRequests(`Figma plugin disconnected before responding (code ${String(code)}${closeReason}).`, socket);
+        clearSessionAuthTimer(session);
+        session.authSettled = true;
+        handleSocketClose(socket, code, reason);
     });
-});
+}
+wss.on("connection", handlePluginConnection);
 function isPluginConnected() {
     return pluginSocket?.readyState === WebSocket.OPEN;
 }
@@ -450,8 +498,9 @@ function sendToPlugin(command, payload) {
         pending.set(id, { socket: activeSocket, resolve, reject, timeout });
         const failSend = (error) => {
             const entry = pending.get(id);
-            if (!entry)
+            if (!entry) {
                 return;
+            }
             clearTimeout(entry.timeout);
             pending.delete(id);
             entry.reject(new Error(`Failed to send Figma plugin command "${command}": ${formatError(error)}`));
