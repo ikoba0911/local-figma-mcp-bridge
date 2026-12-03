@@ -684,12 +684,73 @@ describe("MCP server WebSocket security guards", () => {
     noOriginSocket.close();
   });
 
-  it("enforces FIGMA_BRIDGE_TOKEN when set and accepts matching ?token= query parameter", async () => {
+  it("authenticates via initial auth message and rejects invalid, non-auth, or timed-out connections", async () => {
+    const token = "super-secret-bridge-token-123";
+    const server = await startServer({
+      FIGMA_BRIDGE_TOKEN: token,
+      FIGMA_BRIDGE_AUTH_TIMEOUT_MS: "100",
+    });
+
+    const waitForClose = (ws) =>
+      new Promise((resolve) => {
+        ws.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+      });
+
+    // 1. Valid initial auth message succeeds, returns auth_ok, and serves commands.
+    const validSocket = await server.connectPlugin("", { headers: { Origin: "null" } });
+    const unauthStatus = parseToolJson(await server.callTool("figma_status"));
+    assert.equal(unauthStatus.connected, false);
+
+    const authOkPromise = new Promise((resolve) => {
+      validSocket.once("message", (raw) => resolve(JSON.parse(raw.toString())));
+    });
+    validSocket.send(JSON.stringify({ type: "auth", token }));
+    const authOk = await authOkPromise;
+    assert.deepEqual(authOk, { type: "auth_ok" });
+
+    const authedStatus = parseToolJson(await server.callTool("figma_status"));
+    assert.equal(authedStatus.connected, true);
+
+    // 2. Unauthenticated socket does NOT supersede active authenticated pluginSocket.
+    const badTokenSocket = await server.connectPlugin("", { headers: { Origin: "null" } });
+    const badTokenClosed = waitForClose(badTokenSocket);
+    badTokenSocket.send(JSON.stringify({ type: "auth", token: "wrong-token" }));
+    assert.equal((await badTokenClosed).code, 1008);
+
+    const nonAuthSocket = await server.connectPlugin("", { headers: { Origin: "null" } });
+    const nonAuthClosed = waitForClose(nonAuthSocket);
+    nonAuthSocket.send(JSON.stringify({ id: "1", type: "result", payload: {} }));
+    assert.equal((await nonAuthClosed).code, 1008);
+
+    const malformedSocket = await server.connectPlugin("", { headers: { Origin: "null" } });
+    const malformedClosed = waitForClose(malformedSocket);
+    malformedSocket.send("{not-json");
+    assert.equal((await malformedClosed).code, 1008);
+
+    const silentSocket = await server.connectPlugin("", { headers: { Origin: "null" } });
+    const silentClosed = waitForClose(silentSocket);
+    assert.equal((await silentClosed).code, 1008);
+
+    // Active authenticated socket is still connected and handles commands.
+    validSocket.once("message", (raw) => {
+      const request = JSON.parse(raw.toString());
+      validSocket.send(
+        JSON.stringify({
+          id: request.id,
+          type: "result",
+          payload: { fileName: "Authed File" },
+        }),
+      );
+    });
+    const fileInfo = parseToolJson(await server.callTool("figma_file_info"));
+    assert.deepEqual(fileInfo, { fileName: "Authed File" });
+
+    validSocket.close();
+  });
+
+  it("supports deprecated ?token= query parameter for backward compatibility with stderr warning", async () => {
     const token = "super-secret-bridge-token-123";
     const server = await startServer({ FIGMA_BRIDGE_TOKEN: token });
-
-    const missingToken = await expectWebSocketRejection(server.wsUrl);
-    assert.equal(missingToken.statusCode, 401);
 
     const wrongLengthToken = await expectWebSocketRejection(`${server.wsUrl}?token=short`);
     assert.equal(wrongLengthToken.statusCode, 401);
@@ -706,6 +767,8 @@ describe("MCP server WebSocket security guards", () => {
 
     const status = parseToolJson(await server.callTool("figma_status"));
     assert.equal(status.connected, true);
+    assert.match(server.stderr, /DEPRECATION WARNING/i);
+    assert.match(server.stderr, /\?token=/);
     validSocket.close();
   });
 
@@ -783,16 +846,25 @@ describe("MCP server WebSocket security guards", () => {
     }
   });
 
-  it("fails fast when FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS is invalid", async () => {
+  it("fails fast when FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS or FIGMA_BRIDGE_AUTH_TIMEOUT_MS is invalid", async () => {
     const port = await getFreePort();
-    const result = await spawnServerProcess({
+    const invalidHeartbeat = await spawnServerProcess({
       FIGMA_BRIDGE_HOST: "127.0.0.1",
       FIGMA_BRIDGE_PORT: String(port),
       FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS: "0",
     });
 
-    assert.notEqual(result.code, 0);
-    assert.match(result.stderr, /FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS/);
+    assert.notEqual(invalidHeartbeat.code, 0);
+    assert.match(invalidHeartbeat.stderr, /FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS/);
+
+    const invalidAuthTimeout = await spawnServerProcess({
+      FIGMA_BRIDGE_HOST: "127.0.0.1",
+      FIGMA_BRIDGE_PORT: String(port),
+      FIGMA_BRIDGE_AUTH_TIMEOUT_MS: "0",
+    });
+
+    assert.notEqual(invalidAuthTimeout.code, 0);
+    assert.match(invalidAuthTimeout.stderr, /FIGMA_BRIDGE_AUTH_TIMEOUT_MS/);
   });
 
   it("fails fast with clean stdout when FIGMA_BRIDGE_PORT is invalid", async () => {

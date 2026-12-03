@@ -236,11 +236,17 @@ describe("Figma plugin UI bundle behavior", () => {
     });
 
     assert.equal(socketInstances.length, 1);
-    assert.equal(socketInstances[0].url, "ws://localhost:8787?token=real-token");
+    assert.equal(socketInstances[0].url, "ws://localhost:8787");
 
     const socket = socketInstances[0];
     socket.readyState = 1;
     socket.dispatch("open");
+    assert.equal(socket.sent.length, 1);
+    assert.deepEqual(JSON.parse(socket.sent[0]), {
+      type: "auth",
+      token: "real-token",
+    });
+
     socket.dispatch("message", {
       data: JSON.stringify({
         id: "req-auth",
@@ -262,7 +268,7 @@ describe("Figma plugin UI bundle behavior", () => {
       });
     }
 
-    assert.equal(socket.sent.length, 0);
+    assert.equal(socket.sent.length, 1);
 
     windowObj.onmessage({
       source: parentObj,
@@ -275,16 +281,16 @@ describe("Figma plugin UI bundle behavior", () => {
       },
     });
 
-    assert.equal(socket.sent.length, 1);
-    assert.deepEqual(JSON.parse(socket.sent[0]), {
+    assert.equal(socket.sent.length, 2);
+    assert.deepEqual(JSON.parse(socket.sent[1]), {
       id: "req-auth",
       type: "result",
       payload: { ok: true },
     });
   });
 
-  it("appends encoded token to WebSocket URL while keeping #url free of secrets", () => {
-    const { elements, socketInstances, windowObj, parentObj } = createUiHarness();
+  it("sends initial auth message on open without ?token= in URL and ignores auth_ok", () => {
+    const { elements, postedToMain, socketInstances, windowObj, parentObj } = createUiHarness();
 
     windowObj.onmessage({
       source: parentObj,
@@ -292,9 +298,25 @@ describe("Figma plugin UI bundle behavior", () => {
     });
 
     assert.equal(socketInstances.length, 1);
-    assert.equal(socketInstances[0].url, "ws://localhost:8787?token=secret%2Btoken%2F1");
+    const socket = socketInstances[0];
+    assert.equal(socket.url, "ws://localhost:8787");
     assert.equal(elements.get("token").value, "secret+token/1");
     assert.equal(elements.get("url").textContent, "ws://localhost:8787");
+    assert.equal(socket.sent.length, 0);
+
+    socket.readyState = 1;
+    socket.dispatch("open");
+    assert.equal(socket.sent.length, 1);
+    assert.deepEqual(JSON.parse(socket.sent[0]), {
+      type: "auth",
+      token: "secret+token/1",
+    });
+
+    const postedBeforeAuthOk = postedToMain.length;
+    socket.dispatch("message", {
+      data: JSON.stringify({ type: "auth_ok" }),
+    });
+    assert.equal(postedToMain.length, postedBeforeAuthOk);
   });
 
   it("saves updated token and reconnects cleanly when token changes or is cleared", () => {
@@ -325,8 +347,15 @@ describe("Figma plugin UI bundle behavior", () => {
     });
     assert.equal(socketInstances.length, 2);
     assert.equal(socketInstances[0].closed, true);
-    assert.equal(socketInstances[1].url, "ws://localhost:8787?token=new-token");
+    assert.equal(socketInstances[1].url, "ws://localhost:8787");
     assert.equal(elements.get("url").textContent, "ws://localhost:8787");
+
+    socketInstances[1].readyState = 1;
+    socketInstances[1].dispatch("open");
+    assert.deepEqual(JSON.parse(socketInstances[1].sent[0]), {
+      type: "auth",
+      token: "new-token",
+    });
 
     tokenInput.value = "";
     tokenInput.dispatch("change");
@@ -337,6 +366,10 @@ describe("Figma plugin UI bundle behavior", () => {
     assert.equal(socketInstances.length, 3);
     assert.equal(socketInstances[1].closed, true);
     assert.equal(socketInstances[2].url, "ws://localhost:8787");
+
+    socketInstances[2].readyState = 1;
+    socketInstances[2].dispatch("open");
+    assert.equal(socketInstances[2].sent.length, 0);
   });
 
   it("handles synchronous socket.send failures without throwing and resets UI state", () => {

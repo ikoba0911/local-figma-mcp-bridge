@@ -33,9 +33,12 @@ const MAX_PORT = 65535;
 const COMMAND_TIMEOUT_MS = 20_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const MIN_HEARTBEAT_INTERVAL_MS = 1;
+const DEFAULT_AUTH_TIMEOUT_MS = 5_000;
+const MIN_AUTH_TIMEOUT_MS = 1;
 // 16 MiB allows large base64-encoded SVG/PNG exports while bounding memory usage.
 const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
 const WS_CLOSE_NORMAL = 1000;
+const WS_CLOSE_POLICY_VIOLATION = 1008;
 const DEFAULT_BRIDGE_HOST = "localhost";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const TOKEN_QUERY_PARAM = "token";
@@ -88,22 +91,27 @@ try {
   process.exit(1);
 }
 
-function parseHeartbeatIntervalMs(rawInterval: string | undefined): number {
-  if (rawInterval === undefined) {
-    return DEFAULT_HEARTBEAT_INTERVAL_MS;
+function parsePositiveIntEnv(
+  rawValue: string | undefined,
+  envName: string,
+  defaultValue: number,
+  minValue: number,
+): number {
+  if (rawValue === undefined) {
+    return defaultValue;
   }
 
-  const trimmed = rawInterval.trim();
+  const trimmed = rawValue.trim();
   if (!/^\d+$/.test(trimmed)) {
     throw new Error(
-      `Invalid FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS "${rawInterval}": expected a positive integer in milliseconds.`,
+      `Invalid ${envName} "${rawValue}": expected a positive integer in milliseconds.`,
     );
   }
 
   const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed) || parsed < MIN_HEARTBEAT_INTERVAL_MS) {
+  if (!Number.isSafeInteger(parsed) || parsed < minValue) {
     throw new Error(
-      `Invalid FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS "${rawInterval}": expected a positive integer in milliseconds.`,
+      `Invalid ${envName} "${rawValue}": expected a positive integer in milliseconds.`,
     );
   }
 
@@ -111,8 +119,20 @@ function parseHeartbeatIntervalMs(rawInterval: string | undefined): number {
 }
 
 let heartbeatIntervalMs: number;
+let authTimeoutMs: number;
 try {
-  heartbeatIntervalMs = parseHeartbeatIntervalMs(process.env.FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS);
+  heartbeatIntervalMs = parsePositiveIntEnv(
+    process.env.FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS,
+    "FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS",
+    DEFAULT_HEARTBEAT_INTERVAL_MS,
+    MIN_HEARTBEAT_INTERVAL_MS,
+  );
+  authTimeoutMs = parsePositiveIntEnv(
+    process.env.FIGMA_BRIDGE_AUTH_TIMEOUT_MS,
+    "FIGMA_BRIDGE_AUTH_TIMEOUT_MS",
+    DEFAULT_AUTH_TIMEOUT_MS,
+    MIN_AUTH_TIMEOUT_MS,
+  );
 } catch (error) {
   logError(formatError(error));
   process.exit(1);
@@ -192,6 +212,7 @@ try {
 }
 const pending = new Map<string, PendingRequest>();
 const heartbeatTimers = new Map<WebSocket, NodeJS.Timeout>();
+const authenticatedRequests = new WeakSet<IncomingMessage>();
 
 let pluginSocket: WebSocket | undefined;
 let lastPluginSeenAt: string | undefined;
@@ -245,20 +266,17 @@ function sha256(value: string): Buffer {
   return createHash("sha256").update(value).digest();
 }
 
-function isTokenValid(request: IncomingMessage, expectedToken: string): boolean {
-  let provided: string | null;
-  try {
-    provided = new URL(request.url ?? "/", "http://localhost").searchParams.get(TOKEN_QUERY_PARAM);
-  } catch {
-    return false;
-  }
-
-  if (provided === null) {
-    return false;
-  }
-
+function isTokenMatch(provided: string, expectedToken: string): boolean {
   // Hashing first gives equal-length buffers, which timingSafeEqual requires.
   return timingSafeEqual(sha256(provided), sha256(expectedToken));
+}
+
+function getQueryToken(request: IncomingMessage): string | null {
+  try {
+    return new URL(request.url ?? "/", "http://localhost").searchParams.get(TOKEN_QUERY_PARAM);
+  } catch {
+    return null;
+  }
 }
 
 // Browsers always send an Origin header on WebSocket handshakes, so any web origin is a
@@ -278,10 +296,16 @@ function verifyClient(
     return;
   }
 
-  if (bridgeToken !== undefined && !isTokenValid(info.req, bridgeToken)) {
-    logError("Rejected WebSocket connection with a missing or invalid token.");
-    callback(false, 401, "Unauthorized");
-    return;
+  if (bridgeToken !== undefined) {
+    const queryToken = getQueryToken(info.req);
+    if (queryToken !== null) {
+      if (!isTokenMatch(queryToken, bridgeToken)) {
+        logError("Rejected WebSocket connection with an invalid ?token= query parameter.");
+        callback(false, 401, "Unauthorized");
+        return;
+      }
+      authenticatedRequests.add(info.req);
+    }
   }
 
   callback(true);
@@ -306,59 +330,178 @@ wss.on("error", (error) => {
   logError(`WebSocket server error on ${host}:${String(port)}: ${formatError(error)}`);
 });
 
-wss.on("connection", (socket) => {
+function closeRejectedSocket(socket: WebSocket, reason: string) {
+  try {
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.close(WS_CLOSE_POLICY_VIOLATION, reason);
+    } else if (socket.readyState === WebSocket.CONNECTING) {
+      socket.terminate();
+    }
+  } catch (error) {
+    logError(`Failed to close rejected WebSocket cleanly: ${formatError(error)}`);
+    socket.terminate();
+  }
+}
+
+function sendAuthOk(socket: WebSocket) {
+  if (socket.readyState !== WebSocket.OPEN) {
+    return;
+  }
+
+  try {
+    socket.send(JSON.stringify({ type: "auth_ok" }), (error) => {
+      if (error) {
+        logError(`Failed to send auth_ok to plugin: ${formatError(error)}`);
+      }
+    });
+  } catch (error) {
+    logError(`Failed to send auth_ok to plugin: ${formatError(error)}`);
+  }
+}
+
+wss.on("connection", (socket, request) => {
   if (shutdownPromise) {
     socket.terminate();
     return;
   }
 
-  const previousSocket = pluginSocket;
-  pluginSocket = socket;
-  lastPluginSeenAt = new Date().toISOString();
-
-  if (previousSocket && previousSocket !== socket) {
-    stopHeartbeat(previousSocket);
-    rejectPendingRequests(
-      "Figma plugin connection was replaced by a new connection.",
-      previousSocket,
+  const preAuthenticated = bridgeToken === undefined || authenticatedRequests.has(request);
+  if (bridgeToken !== undefined && preAuthenticated) {
+    logError(
+      'DEPRECATION WARNING: Authenticating via ?token= query parameter is deprecated and will be removed in a future release. Send an initial {"type":"auth","token":"..."} WebSocket message instead.',
     );
-    closeSupersededSocket(previousSocket);
   }
 
+  let isAuthenticated = preAuthenticated;
+  let authSettled = preAuthenticated;
   let isAlive = true;
+  let authTimer: NodeJS.Timeout | undefined;
+
+  const clearAuthTimer = () => {
+    if (authTimer !== undefined) {
+      clearTimeout(authTimer);
+      authTimer = undefined;
+    }
+  };
+
+  const activateSocket = () => {
+    const previousSocket = pluginSocket;
+    pluginSocket = socket;
+    lastPluginSeenAt = new Date().toISOString();
+
+    if (previousSocket && previousSocket !== socket) {
+      stopHeartbeat(previousSocket);
+      rejectPendingRequests(
+        "Figma plugin connection was replaced by a new connection.",
+        previousSocket,
+      );
+      closeSupersededSocket(previousSocket);
+    }
+
+    const heartbeatTimer = setInterval(() => {
+      if (shutdownPromise || pluginSocket !== socket || socket.readyState !== WebSocket.OPEN) {
+        stopHeartbeat(socket);
+        return;
+      }
+
+      if (!isAlive) {
+        logError("Plugin WebSocket heartbeat timed out; terminating stale connection.");
+        terminatePluginSocket(socket, "Figma plugin WebSocket heartbeat timed out.");
+        return;
+      }
+
+      isAlive = false;
+      try {
+        socket.ping();
+      } catch (error) {
+        const message = formatError(error);
+        logError(`Failed to send WebSocket ping to plugin: ${message}`);
+        terminatePluginSocket(socket, `Figma plugin WebSocket ping failed: ${message}`);
+      }
+    }, heartbeatIntervalMs);
+    heartbeatTimer.unref();
+    heartbeatTimers.set(socket, heartbeatTimer);
+  };
+
+  if (isAuthenticated) {
+    activateSocket();
+  } else {
+    authTimer = setTimeout(() => {
+      authTimer = undefined;
+      if (authSettled || shutdownPromise) {
+        return;
+      }
+      authSettled = true;
+      logError("Rejected WebSocket connection: authentication timed out.");
+      closeRejectedSocket(socket, "Authentication timed out");
+    }, authTimeoutMs);
+    authTimer.unref();
+  }
 
   socket.on("pong", () => {
     isAlive = true;
-    if (pluginSocket === socket) {
+    if (isAuthenticated && pluginSocket === socket) {
       lastPluginSeenAt = new Date().toISOString();
     }
   });
 
-  const heartbeatTimer = setInterval(() => {
-    if (shutdownPromise || pluginSocket !== socket || socket.readyState !== WebSocket.OPEN) {
-      stopHeartbeat(socket);
+  socket.on("message", (raw, isBinary) => {
+    if (!isAuthenticated) {
+      if (authSettled) {
+        return;
+      }
+      authSettled = true;
+      clearAuthTimer();
+
+      if (isBinary) {
+        logError("Rejected WebSocket connection: expected JSON auth message.");
+        closeRejectedSocket(socket, "Authentication required");
+        return;
+      }
+
+      let parsedAuth: unknown;
+      try {
+        parsedAuth = JSON.parse(rawDataToString(raw));
+      } catch {
+        logError("Rejected WebSocket connection: malformed JSON auth message.");
+        closeRejectedSocket(socket, "Malformed auth message");
+        return;
+      }
+
+      if (!parsedAuth || typeof parsedAuth !== "object") {
+        logError("Rejected WebSocket connection: invalid auth message payload.");
+        closeRejectedSocket(socket, "Invalid auth message");
+        return;
+      }
+
+      const authMessage = parsedAuth as { type?: unknown; token?: unknown };
+      if (authMessage.type !== "auth") {
+        logError("Rejected WebSocket connection: expected initial auth message.");
+        closeRejectedSocket(socket, "Authentication required");
+        return;
+      }
+
+      if (
+        typeof authMessage.token !== "string" ||
+        bridgeToken === undefined ||
+        !isTokenMatch(authMessage.token, bridgeToken)
+      ) {
+        logError("Rejected WebSocket connection with an invalid auth token.");
+        closeRejectedSocket(socket, "Invalid auth token");
+        return;
+      }
+
+      if (shutdownPromise) {
+        socket.terminate();
+        return;
+      }
+
+      isAuthenticated = true;
+      activateSocket();
+      sendAuthOk(socket);
       return;
     }
 
-    if (!isAlive) {
-      logError("Plugin WebSocket heartbeat timed out; terminating stale connection.");
-      terminatePluginSocket(socket, "Figma plugin WebSocket heartbeat timed out.");
-      return;
-    }
-
-    isAlive = false;
-    try {
-      socket.ping();
-    } catch (error) {
-      const message = formatError(error);
-      logError(`Failed to send WebSocket ping to plugin: ${message}`);
-      terminatePluginSocket(socket, `Figma plugin WebSocket ping failed: ${message}`);
-    }
-  }, heartbeatIntervalMs);
-  heartbeatTimer.unref();
-  heartbeatTimers.set(socket, heartbeatTimer);
-
-  socket.on("message", (raw) => {
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawDataToString(raw));
@@ -395,12 +538,16 @@ wss.on("connection", (socket) => {
   });
 
   socket.on("error", (error) => {
+    clearAuthTimer();
+    authSettled = true;
     const message = formatError(error);
     logError(`Plugin WebSocket error: ${message}`);
     terminatePluginSocket(socket, `Figma plugin WebSocket error: ${message}`);
   });
 
   socket.on("close", (code, reason) => {
+    clearAuthTimer();
+    authSettled = true;
     stopHeartbeat(socket);
     if (pluginSocket === socket) {
       pluginSocket = undefined;
