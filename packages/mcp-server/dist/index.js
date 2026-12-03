@@ -74,11 +74,28 @@ catch (error) {
     logError(formatError(error));
     process.exit(1);
 }
-function isLoopbackHost(rawHost) {
-    return LOOPBACK_HOSTS.has(rawHost.trim().toLowerCase());
+function normalizeBridgeHost(rawHost) {
+    const trimmed = rawHost.trim();
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+        return trimmed.slice(1, -1).trim();
+    }
+    return trimmed;
+}
+function isLoopbackHost(hostName) {
+    return LOOPBACK_HOSTS.has(hostName.toLowerCase());
+}
+function formatWebSocketUrl(bridgeHost, bridgePort) {
+    const urlHost = bridgeHost.includes(":") && !bridgeHost.startsWith("[") ? `[${bridgeHost}]` : bridgeHost;
+    return `ws://${urlHost}:${String(bridgePort)}`;
 }
 function resolveBridgeHost(rawHost, allowNonLoopback) {
-    const resolved = rawHost ?? DEFAULT_BRIDGE_HOST;
+    if (rawHost === undefined) {
+        return DEFAULT_BRIDGE_HOST;
+    }
+    const resolved = normalizeBridgeHost(rawHost);
+    if (resolved.length === 0) {
+        throw new Error("FIGMA_BRIDGE_HOST is set but empty. Unset it or provide a non-empty host.");
+    }
     if (isLoopbackHost(resolved)) {
         return resolved;
     }
@@ -350,7 +367,7 @@ server.registerTool("figma_status", {
     description: "Check whether the local Figma plugin bridge is connected.",
     inputSchema: {},
 }, () => Promise.resolve(asText({
-    websocket: `ws://${host}:${String(port)}`,
+    websocket: formatWebSocketUrl(host, port),
     connected: isPluginConnected(),
     lastPluginSeenAt,
 })));

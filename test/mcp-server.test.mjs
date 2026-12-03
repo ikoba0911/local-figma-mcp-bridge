@@ -740,6 +740,49 @@ describe("MCP server WebSocket security guards", () => {
     assert.match(optedIn.stderr, /FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1/);
   });
 
+  it("normalizes FIGMA_BRIDGE_HOST and formats IPv6 ::1 URLs with brackets in figma_status", async () => {
+    for (const rawHost of ["::1", "[::1]", "  ::1  ", "  [::1]  "]) {
+      const server = await startServer({
+        FIGMA_BRIDGE_HOST: rawHost,
+      });
+
+      const initialStatus = parseToolJson(await server.callTool("figma_status"));
+      assert.equal(initialStatus.websocket, `ws://[::1]:${server.port}`);
+      assert.equal(new URL(initialStatus.websocket).href, `ws://[::1]:${server.port}/`);
+
+      const socket = await connectPluginSocket(initialStatus.websocket, {
+        headers: { Origin: "null" },
+      });
+      server.sockets.add(socket);
+      socket.on("close", () => server.sockets.delete(socket));
+      assert.equal(socket.readyState, WebSocket.OPEN);
+
+      const connectedStatus = parseToolJson(await server.callTool("figma_status"));
+      assert.equal(connectedStatus.connected, true);
+      socket.close();
+    }
+
+    const trimmedIpv4Server = await startServer({
+      FIGMA_BRIDGE_HOST: "  127.0.0.1  ",
+    });
+    const ipv4Status = parseToolJson(await trimmedIpv4Server.callTool("figma_status"));
+    assert.equal(ipv4Status.websocket, `ws://127.0.0.1:${trimmedIpv4Server.port}`);
+  });
+
+  it("fails fast with clean stdout when FIGMA_BRIDGE_HOST is empty or whitespace-only", async () => {
+    const port = await getFreePort();
+    for (const emptyHost of ["", "   ", "[]", "[ ]"]) {
+      const result = await spawnServerProcess({
+        FIGMA_BRIDGE_HOST: emptyHost,
+        FIGMA_BRIDGE_PORT: String(port),
+      });
+
+      assert.notEqual(result.code, 0, `Expected non-zero exit code for host "${emptyHost}"`);
+      assert.equal(result.stdout, "", `Expected clean stdout for host "${emptyHost}"`);
+      assert.match(result.stderr, /FIGMA_BRIDGE_HOST/);
+    }
+  });
+
   it("fails fast when FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS is invalid", async () => {
     const port = await getFreePort();
     const result = await spawnServerProcess({
