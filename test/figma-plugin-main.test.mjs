@@ -395,6 +395,157 @@ describe("Figma plugin main bundle behavior", () => {
     ]);
   });
 
+  it("truncates getSelection when total serialized nodes exceed the cap", async () => {
+    function countSerializedNodes(nodes) {
+      let total = 0;
+      for (const node of nodes) {
+        total += 1;
+        if (Array.isArray(node.children)) {
+          total += countSerializedNodes(node.children);
+        }
+      }
+      return total;
+    }
+
+    const smallRes = await createPluginHarness({
+      currentPage: {
+        id: "0:1",
+        name: "Page 1",
+        selection: [
+          {
+            id: "1:1",
+            name: "Card",
+            type: "FRAME",
+            children: [{ id: "1:2", name: "Title", type: "TEXT" }],
+          },
+        ],
+      },
+    }).sendCommand("getSelection", { depth: 1 }, "req-small");
+
+    assert.equal(smallRes.type, "mcp-result");
+    assert.equal(smallRes.payload.truncated, false);
+    assert.equal(smallRes.payload.serializedNodeCount, 2);
+    assert.equal(smallRes.payload.maxSerializedNodes, 500);
+
+    // 1 root + 600 children exceeds MAX_SERIALIZED_NODES (500)
+    const manyChildren = Array.from({ length: 600 }, (_, index) => ({
+      id: `2:${String(index + 1)}`,
+      name: `Child ${String(index + 1)}`,
+      type: "RECTANGLE",
+    }));
+    const nestedRes = await createPluginHarness({
+      currentPage: {
+        id: "0:1",
+        name: "Page 1",
+        selection: [
+          {
+            id: "2:0",
+            name: "Huge Frame",
+            type: "FRAME",
+            children: manyChildren,
+          },
+        ],
+      },
+    }).sendCommand("getSelection", { depth: 1 }, "req-nested-cap");
+
+    assert.equal(nestedRes.type, "mcp-result");
+    assert.equal(nestedRes.payload.truncated, true);
+    assert.equal(nestedRes.payload.serializedNodeCount, 500);
+    assert.equal(nestedRes.payload.maxSerializedNodes, 500);
+    assert.equal(countSerializedNodes(nestedRes.payload.selection), 500);
+    assert.equal(nestedRes.payload.selection[0].children.length, 499);
+
+    // 550 root nodes also stops at 500
+    const manyRoots = Array.from({ length: 550 }, (_, index) => ({
+      id: `3:${String(index + 1)}`,
+      name: `Root ${String(index + 1)}`,
+      type: "FRAME",
+    }));
+    const rootsRes = await createPluginHarness({
+      currentPage: {
+        id: "0:1",
+        name: "Page 1",
+        selection: manyRoots,
+      },
+    }).sendCommand("getSelection", { depth: 0 }, "req-roots-cap");
+
+    assert.equal(rootsRes.type, "mcp-result");
+    assert.equal(rootsRes.payload.truncated, true);
+    assert.equal(rootsRes.payload.serializedNodeCount, 500);
+    assert.equal(rootsRes.payload.selection.length, 500);
+  });
+
+  it("rejects exportSelection when selection count or cumulative payload exceeds limits", async () => {
+    let overCountExportCalls = 0;
+    const overCountSelection = Array.from({ length: 21 }, (_, index) => ({
+      id: `7:${String(index + 1)}`,
+      name: `Node ${String(index + 1)}`,
+      type: "FRAME",
+      async exportAsync() {
+        overCountExportCalls += 1;
+        return new Uint8Array([1, 2, 3]);
+      },
+    }));
+
+    const overCountRes = await createPluginHarness({
+      currentPage: {
+        id: "0:1",
+        name: "Page 1",
+        selection: overCountSelection,
+      },
+    }).sendCommand("exportSelection", {}, "req-over-count");
+
+    assert.equal(overCountRes.type, "mcp-error");
+    assert.match(overCountRes.error, /21 selected nodes.*maximum is 20/);
+    assert.equal(overCountExportCalls, 0);
+
+    // 8 MiB raw bytes -> ~10.67 MiB base64 (> 10 MiB limit)
+    const oversizedBytes = new Uint8Array(8 * 1024 * 1024);
+    const oversizedPngRes = await createPluginHarness({
+      currentPage: {
+        id: "0:1",
+        name: "Page 1",
+        selection: [
+          {
+            id: "8:1",
+            name: "Huge Artboard",
+            type: "FRAME",
+            async exportAsync() {
+              return oversizedBytes;
+            },
+          },
+        ],
+      },
+    }).sendCommand("exportSelection", { format: "PNG", scale: 4 }, "req-oversized-png");
+
+    assert.equal(oversizedPngRes.type, "mcp-error");
+    assert.match(oversizedPngRes.error, /10 MiB base64 size limit/);
+    assert.match(oversizedPngRes.error, /lower the scale/i);
+
+    // Cumulative size across nodes: 3 MiB raw = 4 MiB base64 each; 3rd node hits 12 MiB > 10 MiB
+    const chunkBytes = new Uint8Array(3 * 1024 * 1024);
+    const exportedNodeIds = [];
+    const cumulativeRes = await createPluginHarness({
+      currentPage: {
+        id: "0:1",
+        name: "Page 1",
+        selection: ["9:1", "9:2", "9:3", "9:4"].map((id) => ({
+          id,
+          name: `Frame ${id}`,
+          type: "FRAME",
+          async exportAsync() {
+            exportedNodeIds.push(id);
+            return chunkBytes;
+          },
+        })),
+      },
+    }).sendCommand("exportSelection", { format: "SVG" }, "req-cumulative-svg");
+
+    assert.equal(cumulativeRes.type, "mcp-error");
+    assert.match(cumulativeRes.error, /10 MiB base64 size limit/);
+    assert.deepEqual(exportedNodeIds, ["9:1", "9:2", "9:3"]);
+  });
+
   it("returns mcp-error for unknown commands", async () => {
     const { sendCommand } = createPluginHarness();
     const response = await sendCommand("nonExistentCommand", {}, "req-unknown");
