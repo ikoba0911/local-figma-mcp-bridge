@@ -243,12 +243,15 @@
     if (!isNonEmptyString(pluginMessage.requestId)) {
       return null;
     }
-    return {
+    const response = {
       type: pluginMessage.type,
       requestId: pluginMessage.requestId,
-      payload: pluginMessage.payload,
-      error: typeof pluginMessage.error === "string" ? pluginMessage.error : void 0
+      payload: pluginMessage.payload
     };
+    if (typeof pluginMessage.error === "string") {
+      response.error = pluginMessage.error;
+    }
+    return response;
   }
   function setConnectionState(state) {
     const { status, hint } = CONNECTION_UI[state];
@@ -275,6 +278,44 @@
     window.clearTimeout(reconnectTimer);
     reconnectTimer = void 0;
   }
+  function sendAuthMessage(targetSocket) {
+    if (currentToken.length === 0) {
+      return true;
+    }
+    try {
+      targetSocket.send(
+        JSON.stringify({
+          type: "auth",
+          token: currentToken
+        })
+      );
+      return true;
+    } catch (error) {
+      console.error("Failed to send WebSocket auth message:", error);
+      pendingRequests.clear();
+      setConnectionState("disconnected");
+      targetSocket.close();
+      return false;
+    }
+  }
+  function forwardSocketCommand(data) {
+    const request = parseBridgeRequest(data);
+    if (!request) {
+      return;
+    }
+    pendingRequests.set(request.id, request);
+    parent.postMessage(
+      {
+        pluginMessage: {
+          type: "mcp-command",
+          requestId: request.id,
+          command: request.command,
+          payload: request.payload
+        }
+      },
+      "*"
+    );
+  }
   function connect(initialState = "disconnected") {
     clearReconnectTimer();
     pendingRequests.clear();
@@ -285,24 +326,8 @@
     const currentSocket = new WebSocket(bridgeUrl);
     socket = currentSocket;
     currentSocket.addEventListener("open", () => {
-      if (socket !== currentSocket) {
+      if (socket !== currentSocket || !sendAuthMessage(currentSocket)) {
         return;
-      }
-      if (currentToken.length > 0) {
-        try {
-          currentSocket.send(
-            JSON.stringify({
-              type: "auth",
-              token: currentToken
-            })
-          );
-        } catch (error) {
-          console.error("Failed to send WebSocket auth message:", error);
-          pendingRequests.clear();
-          setConnectionState("disconnected");
-          currentSocket.close();
-          return;
-        }
       }
       reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
       setConnectionState("connected");
@@ -325,22 +350,7 @@
       if (socket !== currentSocket) {
         return;
       }
-      const request = parseBridgeRequest(event.data);
-      if (!request) {
-        return;
-      }
-      pendingRequests.set(request.id, request);
-      parent.postMessage(
-        {
-          pluginMessage: {
-            type: "mcp-command",
-            requestId: request.id,
-            command: request.command,
-            payload: request.payload
-          }
-        },
-        "*"
-      );
+      forwardSocketCommand(event.data);
     });
   }
   function saveAndReconnect(rawToken) {

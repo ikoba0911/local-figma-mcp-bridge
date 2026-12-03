@@ -33,6 +33,42 @@ interface SerializedNode {
   children?: SerializedNode[];
 }
 
+interface FileInfo {
+  fileKey: string | undefined;
+  rootName: string;
+  currentPage: {
+    id: string;
+    name: string;
+    selectionCount: number;
+  };
+}
+
+interface SelectionResult extends FileInfo {
+  selection: SerializedNode[];
+  truncated: boolean;
+  serializedNodeCount: number;
+  maxSerializedNodes: number;
+}
+
+interface ExportedNode {
+  id: string;
+  name: string;
+  format: "SVG" | "PNG";
+  mimeType: "image/svg+xml" | "image/png";
+  base64: string;
+}
+
+interface SerializedPaint {
+  type: Paint["type"];
+  visible: boolean | undefined;
+  opacity: number | undefined;
+  color?: {
+    r: number;
+    g: number;
+    b: number;
+  };
+}
+
 interface NumberValidationOptions {
   min: number;
   max: number;
@@ -179,7 +215,7 @@ figma.ui.onmessage = (message: unknown) => {
   void handleUiMessage(message);
 };
 
-async function runCommand(command: string, payload: unknown) {
+async function runCommand(command: string, payload: unknown): Promise<unknown> {
   switch (command) {
     case "fileInfo":
       return getFileInfo();
@@ -192,7 +228,7 @@ async function runCommand(command: string, payload: unknown) {
   }
 }
 
-function getFileInfo() {
+function getFileInfo(): FileInfo {
   return {
     fileKey: figma.fileKey,
     rootName: figma.root.name,
@@ -204,7 +240,7 @@ function getFileInfo() {
   };
 }
 
-function getSelection(payload: unknown) {
+function getSelection(payload: unknown): SelectionResult {
   const depth = readNumber(payload, "depth", DEPTH_DEFAULT, DEPTH_BOUNDS);
   const fileInfo = getFileInfo();
   const state: TraversalState = {
@@ -233,7 +269,7 @@ function getSelection(payload: unknown) {
   };
 }
 
-async function exportSelection(payload: unknown) {
+async function exportSelection(payload: unknown): Promise<{ exports: ExportedNode[] }> {
   const selection = figma.currentPage.selection;
   if (selection.length === 0) {
     throw new Error("Select at least one node in Figma before exporting.");
@@ -252,7 +288,7 @@ async function exportSelection(payload: unknown) {
   }
 
   let totalBase64Bytes = 0;
-  const exports = [];
+  const exports: ExportedNode[] = [];
 
   // Export sequentially so oversized selections fail fast without buffering all nodes in memory.
   for (const node of selection) {
@@ -291,7 +327,7 @@ async function exportSelection(payload: unknown) {
   return { exports };
 }
 
-function formatExportSizeError(format: string, maxBytes: number) {
+function formatExportSizeError(format: string, maxBytes: number): string {
   const maxMiB = String(Math.round((maxBytes / (1024 * 1024)) * 10) / 10);
   const hint =
     format === "PNG"
@@ -300,48 +336,97 @@ function formatExportSizeError(format: string, maxBytes: number) {
   return `Exported payload exceeds the ${maxMiB} MiB base64 size limit. ${hint}`;
 }
 
+function applyNodeMetadata(node: SceneNode, serialized: SerializedNode): void {
+  if ("visible" in node) {
+    serialized.visible = node.visible;
+  }
+  if ("locked" in node) {
+    serialized.locked = node.locked;
+  }
+  if ("x" in node) {
+    serialized.x = round(node.x);
+  }
+  if ("y" in node) {
+    serialized.y = round(node.y);
+  }
+  if ("width" in node) {
+    serialized.width = round(node.width);
+  }
+  if ("height" in node) {
+    serialized.height = round(node.height);
+  }
+}
+
+function applyNodeStyling(node: SceneNode, serialized: SerializedNode): void {
+  if ("fills" in node) {
+    serialized.fills = serializePaints(node.fills);
+  }
+  if ("strokes" in node) {
+    serialized.strokes = serializePaints(node.strokes);
+  }
+  if ("effects" in node) {
+    serialized.effects = node.effects;
+  }
+  if ("layoutMode" in node) {
+    serialized.layoutMode = node.layoutMode;
+  }
+  if ("primaryAxisSizingMode" in node) {
+    serialized.primaryAxisSizingMode = node.primaryAxisSizingMode;
+  }
+  if ("counterAxisSizingMode" in node) {
+    serialized.counterAxisSizingMode = node.counterAxisSizingMode;
+  }
+}
+
+function serializeChildren(
+  node: SceneNode,
+  depth: number,
+  state: TraversalState,
+): SerializedNode[] | undefined {
+  if (depth <= 0 || !("children" in node)) {
+    return undefined;
+  }
+
+  const children: SerializedNode[] = [];
+  for (const child of node.children) {
+    if (state.count >= state.maxNodes) {
+      state.truncated = true;
+      break;
+    }
+    children.push(serializeNode(child, depth - 1, state));
+  }
+
+  if (children.length > 0 || node.children.length === 0) {
+    return children;
+  }
+  return undefined;
+}
+
 function serializeNode(node: SceneNode, depth: number, state: TraversalState): SerializedNode {
   state.count += 1;
   const serialized: SerializedNode = {
     id: node.id,
     name: node.name,
     type: node.type,
-    visible: "visible" in node ? node.visible : undefined,
-    locked: "locked" in node ? node.locked : undefined,
   };
 
-  if ("x" in node) serialized.x = round(node.x);
-  if ("y" in node) serialized.y = round(node.y);
-  if ("width" in node) serialized.width = round(node.width);
-  if ("height" in node) serialized.height = round(node.height);
-  if ("fills" in node) serialized.fills = serializePaints(node.fills);
-  if ("strokes" in node) serialized.strokes = serializePaints(node.strokes);
-  if ("effects" in node) serialized.effects = node.effects;
-  if ("layoutMode" in node) serialized.layoutMode = node.layoutMode;
-  if ("primaryAxisSizingMode" in node)
-    serialized.primaryAxisSizingMode = node.primaryAxisSizingMode;
-  if ("counterAxisSizingMode" in node)
-    serialized.counterAxisSizingMode = node.counterAxisSizingMode;
+  applyNodeMetadata(node, serialized);
+  applyNodeStyling(node, serialized);
 
-  if (depth > 0 && "children" in node) {
-    const children: SerializedNode[] = [];
-    for (const child of node.children) {
-      if (state.count >= state.maxNodes) {
-        state.truncated = true;
-        break;
-      }
-      children.push(serializeNode(child, depth - 1, state));
-    }
-    if (children.length > 0 || node.children.length === 0) {
-      serialized.children = children;
-    }
+  const children = serializeChildren(node, depth, state);
+  if (children !== undefined) {
+    serialized.children = children;
   }
 
   return serialized;
 }
 
-function serializePaints(paints: readonly Paint[] | PluginAPI["mixed"]) {
-  if (paints === figma.mixed) return "mixed";
+function serializePaints(
+  paints: readonly Paint[] | PluginAPI["mixed"],
+): SerializedPaint[] | "mixed" {
+  if (paints === figma.mixed) {
+    return "mixed";
+  }
 
   return paints.map((paint) => {
     if (paint.type === "SOLID") {
@@ -365,36 +450,39 @@ function serializePaints(paints: readonly Paint[] | PluginAPI["mixed"]) {
   });
 }
 
+function readPayloadProperty(payload: unknown, key: string): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return undefined;
+  }
+  if (!Object.prototype.hasOwnProperty.call(payload, key)) {
+    return undefined;
+  }
+
+  return (payload as Record<string, unknown>)[key];
+}
+
 function readNumber(
   payload: unknown,
   key: string,
   fallback: number,
   options: NumberValidationOptions,
-) {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+): number {
+  const value = readPayloadProperty(payload, key);
+  if (value === undefined) {
     return fallback;
   }
-  if (!Object.prototype.hasOwnProperty.call(payload, key)) {
-    return fallback;
-  }
-
-  const value = (payload as Record<string, unknown>)[key];
-  if (value === undefined) return fallback;
 
   if (typeof value !== "number" || !Number.isFinite(value)) {
     throw new Error(formatNumberRangeError(key, options));
   }
-  if (options.integer && !Number.isInteger(value)) {
-    throw new Error(formatNumberRangeError(key, options));
-  }
-  if (value < options.min || value > options.max) {
+  if ((options.integer && !Number.isInteger(value)) || value < options.min || value > options.max) {
     throw new Error(formatNumberRangeError(key, options));
   }
 
   return value;
 }
 
-function formatNumberRangeError(key: string, options: NumberValidationOptions) {
+function formatNumberRangeError(key: string, options: NumberValidationOptions): string {
   const kind = options.integer ? "an integer" : "a finite number";
   return `${key} must be ${kind} between ${String(options.min)} and ${String(options.max)}.`;
 }
@@ -404,15 +492,8 @@ function readString(
   key: string,
   fallback: string,
   errorMessage = `${key} must be a string.`,
-) {
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    return fallback;
-  }
-  if (!Object.prototype.hasOwnProperty.call(payload, key)) {
-    return fallback;
-  }
-
-  const value = (payload as Record<string, unknown>)[key];
+): string {
+  const value = readPayloadProperty(payload, key);
   if (value === undefined) {
     return fallback;
   }
@@ -423,6 +504,6 @@ function readString(
   return value;
 }
 
-function round(value: number) {
+function round(value: number): number {
   return Math.round(value * 100) / 100;
 }

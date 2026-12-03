@@ -3,6 +3,25 @@ import eslintConfigPrettier from "eslint-config-prettier";
 import globals from "globals";
 import tseslint from "typescript-eslint";
 
+const tsRules = {
+  curly: ["error", "all"],
+  eqeqeq: ["error", "always"],
+  // MCP uses stdio for JSON-RPC; only stderr logging is permitted.
+  "no-console": ["error", { allow: ["error", "warn"] }],
+  "no-implicit-coercion": "error",
+  "object-shorthand": "error",
+  complexity: ["error", 10],
+  "max-depth": ["error", 3],
+  "max-lines-per-function": ["error", { max: 60, skipBlankLines: true, skipComments: true }],
+  "@typescript-eslint/consistent-type-imports": [
+    "error",
+    { prefer: "type-imports", fixStyle: "separate-type-imports" },
+  ],
+  "@typescript-eslint/explicit-function-return-type": ["error", { allowExpressions: true }],
+  "@typescript-eslint/no-shadow": "error",
+  "@typescript-eslint/switch-exhaustiveness-check": "error",
+};
+
 export default tseslint.config(
   {
     ignores: ["**/dist/**", "**/node_modules/**"],
@@ -38,19 +57,7 @@ export default tseslint.config(
         tsconfigRootDir: import.meta.dirname,
       },
     },
-    rules: {
-      curly: ["error", "all"],
-      eqeqeq: ["error", "always"],
-      // MCP uses stdio for JSON-RPC; only stderr logging is permitted.
-      "no-console": ["error", { allow: ["error", "warn"] }],
-      "no-implicit-coercion": "error",
-      "object-shorthand": "error",
-      "@typescript-eslint/consistent-type-imports": [
-        "error",
-        { prefer: "type-imports", fixStyle: "separate-type-imports" },
-      ],
-      "@typescript-eslint/switch-exhaustiveness-check": "error",
-    },
+    rules: tsRules,
   },
   {
     files: ["packages/figma-plugin/src/main.ts"],
@@ -61,18 +68,7 @@ export default tseslint.config(
         tsconfigRootDir: import.meta.dirname,
       },
     },
-    rules: {
-      curly: ["error", "all"],
-      eqeqeq: ["error", "always"],
-      "no-console": ["error", { allow: ["error", "warn"] }],
-      "no-implicit-coercion": "error",
-      "object-shorthand": "error",
-      "@typescript-eslint/consistent-type-imports": [
-        "error",
-        { prefer: "type-imports", fixStyle: "separate-type-imports" },
-      ],
-      "@typescript-eslint/switch-exhaustiveness-check": "error",
-    },
+    rules: tsRules,
   },
   {
     files: ["packages/figma-plugin/src/ui.ts"],
@@ -86,18 +82,7 @@ export default tseslint.config(
         tsconfigRootDir: import.meta.dirname,
       },
     },
-    rules: {
-      curly: ["error", "all"],
-      eqeqeq: ["error", "always"],
-      "no-console": ["error", { allow: ["error", "warn"] }],
-      "no-implicit-coercion": "error",
-      "object-shorthand": "error",
-      "@typescript-eslint/consistent-type-imports": [
-        "error",
-        { prefer: "type-imports", fixStyle: "separate-type-imports" },
-      ],
-      "@typescript-eslint/switch-exhaustiveness-check": "error",
-    },
+    rules: tsRules,
   },
   eslintConfigPrettier,
 );
