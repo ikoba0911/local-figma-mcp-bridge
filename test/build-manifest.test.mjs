@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { inlineUiScript } from "../packages/figma-plugin/scripts/build.mjs";
 
 const execFileAsync = promisify(execFile);
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -59,12 +60,43 @@ describe("build artifacts and Figma plugin manifest invariants", () => {
       "dist/ui.html must inline the bundled UI script instead of referencing external ui.js",
     );
     assert.ok(uiHtml.includes("<script>") && uiHtml.includes("</script>"));
+    assert.ok(
+      uiHtml.includes('http-equiv="Content-Security-Policy"'),
+      "dist/ui.html must include a Content-Security-Policy meta tag",
+    );
+    assert.ok(uiHtml.includes("default-src 'none'"));
+    assert.ok(uiHtml.includes("style-src 'unsafe-inline'"));
+    assert.ok(uiHtml.includes("script-src 'unsafe-inline'"));
+    assert.ok(
+      uiHtml.includes("connect-src ws://localhost:* ws://127.0.0.1:* ws://[::1]:*"),
+      "dist/ui.html CSP must allow loopback WebSocket connections",
+    );
     assert.ok(uiHtml.includes('id="status"'));
     assert.ok(uiHtml.includes('id="dot"'));
     assert.ok(uiHtml.includes('id="url"'));
     assert.ok(uiHtml.includes('id="token"'));
     assert.ok(uiHtml.includes('id="toggle-token"'));
     assert.ok(uiHtml.includes('id="reconnect"'));
+  });
+
+  it("safely inlines UI script containing replacement patterns and closing script tags", () => {
+    const template = '<html><body><script src="ui.js"></script><p>tail</p></body></html>';
+    const trickyJs = "const a = \"$& $' $` $$ $1\"; const b = '</script>'; const c = '</SCRIPT>';";
+    const result = inlineUiScript(template, trickyJs);
+
+    assert.ok(!result.includes('<script src="ui.js"></script>'));
+    assert.ok(result.includes('"$& $\' $` $$ $1"'), "must not interpret String.replace $ patterns");
+    assert.ok(
+      !result.includes("'</script>'") && !result.includes("'</SCRIPT>'"),
+      "must escape closing </script> tags in bundled JS",
+    );
+    assert.ok(result.includes("'<\\/script>'"));
+    assert.ok(result.endsWith("</script><p>tail</p></body></html>"));
+
+    assert.throws(
+      () => inlineUiScript("<html><body></body></html>", "console.log(1);"),
+      /Expected <script src="ui\.js"><\/script>/,
+    );
   });
 
   it("produces a valid built MCP server entrypoint", async () => {

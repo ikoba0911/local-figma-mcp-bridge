@@ -270,6 +270,10 @@ function saveAndReconnect(rawToken: string) {
 }
 
 window.onmessage = (event: MessageEvent<unknown>) => {
+  if (event.source !== parent) {
+    return;
+  }
+
   const message = parseMainMessage(event.data);
   if (!message) {
     return;
