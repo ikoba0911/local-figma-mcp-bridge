@@ -35,7 +35,7 @@
     "@figma/plugin-typings": "^1.143.0",
     "eslint": "^10.16.0",
     "eslint-config-prettier": "^10.1.9",
-    "globals": "^17.14.0",
+    "globals": "^17.15.0",
     "prettier": "^3.10.1",
     "typescript": "^5.8.0",
     "typescript-eslint": "^8.74.0"
