@@ -13,8 +13,13 @@ const DEFAULT_AUTH_TIMEOUT_MS = 5_000;
 const MIN_AUTH_TIMEOUT_MS = 1;
 // 16 MiB allows large base64-encoded SVG/PNG exports while bounding memory usage.
 const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
+// 4 KiB is ample for an initial auth message while bounding pre-auth memory and CPU.
+const MAX_PRE_AUTH_MESSAGE_BYTES = 4 * 1024;
+// Cap concurrent sockets waiting for initial auth to prevent idle connection exhaustion.
+const MAX_PENDING_UNAUTH_CONNECTIONS = 4;
 const WS_CLOSE_NORMAL = 1000;
 const WS_CLOSE_POLICY_VIOLATION = 1008;
+const WS_CLOSE_MESSAGE_TOO_BIG = 1009;
 const DEFAULT_BRIDGE_HOST = "localhost";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const TOKEN_QUERY_PARAM = "token";
@@ -23,6 +28,16 @@ function logError(message) {
 }
 function formatError(error) {
     return error instanceof Error ? error.message : String(error);
+}
+function getRawDataByteLength(raw) {
+    if (Array.isArray(raw)) {
+        let total = 0;
+        for (const chunk of raw) {
+            total += chunk.byteLength;
+        }
+        return total;
+    }
+    return raw.byteLength;
 }
 function rawDataToString(raw) {
     if (Array.isArray(raw)) {
@@ -136,6 +151,7 @@ catch (error) {
 const pending = new Map();
 const heartbeatTimers = new Map();
 const authenticatedRequests = new WeakSet();
+const pendingAuthSockets = new Set();
 let pluginSocket;
 let lastPluginSeenAt;
 let shutdownPromise;
@@ -207,17 +223,26 @@ function verifyClient(info, callback) {
         callback(false, 403, "Forbidden origin");
         return;
     }
-    if (bridgeToken !== undefined) {
-        const queryToken = getQueryToken(info.req);
-        if (queryToken !== null) {
-            if (!isTokenMatch(queryToken, bridgeToken)) {
-                logError("Rejected WebSocket connection with an invalid ?token= query parameter.");
-                callback(false, 401, "Unauthorized");
-                return;
-            }
-            authenticatedRequests.add(info.req);
-        }
+    if (bridgeToken === undefined) {
+        callback(true);
+        return;
     }
+    const queryToken = getQueryToken(info.req);
+    if (queryToken === null) {
+        if (pendingAuthSockets.size >= MAX_PENDING_UNAUTH_CONNECTIONS) {
+            logError(`Rejected WebSocket connection: pending authentication limit (${String(MAX_PENDING_UNAUTH_CONNECTIONS)}) reached.`);
+            callback(false, 429, "Too Many Requests");
+            return;
+        }
+        callback(true);
+        return;
+    }
+    if (!isTokenMatch(queryToken, bridgeToken)) {
+        logError("Rejected WebSocket connection with an invalid ?token= query parameter.");
+        callback(false, 401, "Unauthorized");
+        return;
+    }
+    authenticatedRequests.add(info.req);
     callback(true);
 }
 const wss = new WebSocketServer({
@@ -234,10 +259,10 @@ wss.on("error", (error) => {
     }
     logError(`WebSocket server error on ${host}:${String(port)}: ${formatError(error)}`);
 });
-function closeRejectedSocket(socket, reason) {
+function closeRejectedSocket(socket, reason, code = WS_CLOSE_POLICY_VIOLATION) {
     try {
         if (socket.readyState === WebSocket.OPEN) {
-            socket.close(WS_CLOSE_POLICY_VIOLATION, reason);
+            socket.close(code, reason);
         }
         else if (socket.readyState === WebSocket.CONNECTING) {
             socket.terminate();
@@ -298,11 +323,17 @@ function activatePluginSocket(socket, getIsAlive, resetIsAlive) {
     }
     startHeartbeat(socket, getIsAlive, resetIsAlive);
 }
-function authenticateSocketMessage(socket, raw, isBinary) {
+function parsePreAuthMessage(socket, raw, isBinary) {
+    const byteLength = getRawDataByteLength(raw);
+    if (byteLength > MAX_PRE_AUTH_MESSAGE_BYTES) {
+        logError(`Rejected WebSocket connection: pre-auth frame size ${String(byteLength)} bytes exceeds ${String(MAX_PRE_AUTH_MESSAGE_BYTES)} byte limit.`);
+        closeRejectedSocket(socket, "Auth message too large", WS_CLOSE_MESSAGE_TOO_BIG);
+        return undefined;
+    }
     if (isBinary) {
         logError("Rejected WebSocket connection: expected JSON auth message.");
         closeRejectedSocket(socket, "Authentication required");
-        return false;
+        return undefined;
     }
     let parsedAuth;
     try {
@@ -311,14 +342,20 @@ function authenticateSocketMessage(socket, raw, isBinary) {
     catch {
         logError("Rejected WebSocket connection: malformed JSON auth message.");
         closeRejectedSocket(socket, "Malformed auth message");
-        return false;
+        return undefined;
     }
     if (!parsedAuth || typeof parsedAuth !== "object") {
         logError("Rejected WebSocket connection: invalid auth message payload.");
         closeRejectedSocket(socket, "Invalid auth message");
+        return undefined;
+    }
+    return parsedAuth;
+}
+function authenticateSocketMessage(socket, raw, isBinary) {
+    const authMessage = parsePreAuthMessage(socket, raw, isBinary);
+    if (!authMessage) {
         return false;
     }
-    const authMessage = parsedAuth;
     if (authMessage.type !== "auth") {
         logError("Rejected WebSocket connection: expected initial auth message.");
         closeRejectedSocket(socket, "Authentication required");
@@ -406,6 +443,17 @@ function clearSessionAuthTimer(session) {
         session.authTimer = undefined;
     }
 }
+function settleSessionAuth(session) {
+    session.authSettled = true;
+    clearSessionAuthTimer(session);
+    pendingAuthSockets.delete(session.socket);
+}
+function beginPendingAuth(session) {
+    pendingAuthSockets.add(session.socket);
+    session.authTimer = startAuthTimeout(session.socket, () => session.authSettled, () => {
+        settleSessionAuth(session);
+    });
+}
 function activateSessionSocket(session) {
     activatePluginSocket(session.socket, () => session.isAlive, () => {
         session.isAlive = false;
@@ -421,8 +469,7 @@ function handleSessionMessage(session, raw, isBinary) {
     if (session.authSettled) {
         return;
     }
-    session.authSettled = true;
-    clearSessionAuthTimer(session);
+    settleSessionAuth(session);
     if (!authenticateSocketMessage(session.socket, raw, isBinary)) {
         return;
     }
@@ -440,6 +487,11 @@ function handlePluginConnection(socket, request) {
         return;
     }
     const preAuthenticated = isRequestPreAuthenticated(request);
+    if (!preAuthenticated && pendingAuthSockets.size >= MAX_PENDING_UNAUTH_CONNECTIONS) {
+        logError(`Rejected WebSocket connection: pending authentication limit (${String(MAX_PENDING_UNAUTH_CONNECTIONS)}) reached.`);
+        closeRejectedSocket(socket, "Too many pending auth connections");
+        return;
+    }
     const session = {
         socket,
         isAuthenticated: preAuthenticated,
@@ -451,10 +503,7 @@ function handlePluginConnection(socket, request) {
         activateSessionSocket(session);
     }
     else {
-        session.authTimer = startAuthTimeout(socket, () => session.authSettled, () => {
-            session.authTimer = undefined;
-            session.authSettled = true;
-        });
+        beginPendingAuth(session);
     }
     socket.on("pong", () => {
         session.isAlive = true;
@@ -466,15 +515,13 @@ function handlePluginConnection(socket, request) {
         handleSessionMessage(session, raw, isBinary);
     });
     socket.on("error", (error) => {
-        clearSessionAuthTimer(session);
-        session.authSettled = true;
+        settleSessionAuth(session);
         const message = formatError(error);
         logError(`Plugin WebSocket error: ${message}`);
         terminatePluginSocket(socket, `Figma plugin WebSocket error: ${message}`);
     });
     socket.on("close", (code, reason) => {
-        clearSessionAuthTimer(session);
-        session.authSettled = true;
+        settleSessionAuth(session);
         handleSocketClose(socket, code, reason);
     });
 }
@@ -580,6 +627,7 @@ function shutdown(reason) {
         for (const socket of Array.from(heartbeatTimers.keys())) {
             stopHeartbeat(socket);
         }
+        pendingAuthSockets.clear();
         const activeSocket = pluginSocket;
         pluginSocket = undefined;
         for (const client of wss.clients) {
