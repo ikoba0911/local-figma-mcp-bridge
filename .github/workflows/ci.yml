@@ -48,5 +48,16 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Verify dist artifacts are up to date
+        run: |
+          status="$(git status --porcelain --untracked-files=all -- 'packages/*/dist/*')"
+          if [ -n "$status" ]; then
+            echo "Committed dist/ artifacts do not match 'npm run build' output."
+            echo "Run 'npm run build' and commit the updated files:"
+            echo "$status"
+            git diff -- 'packages/*/dist/*'
+            exit 1
+          fi
+
       - name: Test
         run: npm test

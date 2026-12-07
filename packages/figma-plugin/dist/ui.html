@@ -146,10 +146,21 @@
 (() => {
   // src/ui.ts
   var bridgeUrl = "ws://localhost:8787";
+  var WS_CLOSE_POLICY_VIOLATION = 1008;
   var INITIAL_RECONNECT_DELAY_MS = 500;
   var MAX_RECONNECT_DELAY_MS = 5e3;
   var STARTUP_TOKEN_TIMEOUT_MS = 150;
+  var AUTH_CONFIRM_FALLBACK_MS = 250;
+  var STABLE_CONNECTION_MS = 1e3;
   var CONNECTION_UI = {
+    authenticating: {
+      status: "Authenticating",
+      hint: "Authenticating with the local MCP server..."
+    },
+    "auth-error": {
+      status: "Authentication failed",
+      hint: "Authentication failed. Check your bridge token and click Reconnect."
+    },
     connected: {
       status: "Connected",
       hint: "Connected to the local MCP server."
@@ -187,6 +198,8 @@
   var socket;
   var reconnectTimer;
   var initialConnectTimer;
+  var authConfirmTimer;
+  var backoffResetTimer;
   var reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
   var currentToken = "";
   var hasInitialConnectionStarted = false;
@@ -198,7 +211,7 @@
   function isNonEmptyString(value) {
     return typeof value === "string" && value.trim().length > 0;
   }
-  function parseBridgeRequest(data) {
+  function parseServerMessage(data) {
     if (typeof data !== "string") {
       return null;
     }
@@ -209,7 +222,13 @@
       console.warn("Ignored malformed WebSocket message", error);
       return null;
     }
-    if (!isRecord(parsed) || parsed.type === "auth_ok" || parsed.type !== "command") {
+    if (!isRecord(parsed)) {
+      return null;
+    }
+    if (parsed.type === "auth_ok") {
+      return { type: "auth_ok" };
+    }
+    if (parsed.type !== "command") {
       return null;
     }
     if (!isNonEmptyString(parsed.id) || !isNonEmptyString(parsed.command)) {
@@ -253,12 +272,20 @@
     }
     return response;
   }
-  function setConnectionState(state) {
+  function setConnectionState(state, hintOverride) {
     const { status, hint } = CONNECTION_UI[state];
     statusEl.textContent = status;
-    hintEl.textContent = hint;
+    hintEl.textContent = hintOverride != null ? hintOverride : hint;
     dotEl.classList.toggle("connected", state === "connected");
-    dotEl.classList.toggle("reconnecting", state === "reconnecting");
+    dotEl.classList.toggle("reconnecting", state === "reconnecting" || state === "authenticating");
+  }
+  function formatAuthErrorHint(reason) {
+    const trimmed = (reason != null ? reason : "").trim();
+    if (trimmed.length === 0) {
+      return CONNECTION_UI["auth-error"].hint;
+    }
+    const detail = trimmed.endsWith(".") ? trimmed : `${trimmed}.`;
+    return `${detail} Check your bridge token and click Reconnect.`;
   }
   function scheduleReconnect() {
     setConnectionState("reconnecting");
@@ -278,6 +305,53 @@
     window.clearTimeout(reconnectTimer);
     reconnectTimer = void 0;
   }
+  function clearAuthConfirmTimer() {
+    if (authConfirmTimer === void 0) {
+      return;
+    }
+    window.clearTimeout(authConfirmTimer);
+    authConfirmTimer = void 0;
+  }
+  function clearBackoffResetTimer() {
+    if (backoffResetTimer === void 0) {
+      return;
+    }
+    window.clearTimeout(backoffResetTimer);
+    backoffResetTimer = void 0;
+  }
+  function clearConnectionTimers() {
+    clearAuthConfirmTimer();
+    clearBackoffResetTimer();
+  }
+  function scheduleBackoffReset(targetSocket) {
+    clearBackoffResetTimer();
+    if (reconnectDelayMs === INITIAL_RECONNECT_DELAY_MS) {
+      return;
+    }
+    backoffResetTimer = window.setTimeout(() => {
+      backoffResetTimer = void 0;
+      if (socket !== targetSocket || targetSocket.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+    }, STABLE_CONNECTION_MS);
+  }
+  function scheduleAuthConfirmFallback(targetSocket) {
+    clearAuthConfirmTimer();
+    authConfirmTimer = window.setTimeout(() => {
+      authConfirmTimer = void 0;
+      if (socket !== targetSocket || targetSocket.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      setConnectionState("connected");
+      scheduleBackoffReset(targetSocket);
+    }, AUTH_CONFIRM_FALLBACK_MS);
+  }
+  function confirmConnected() {
+    clearConnectionTimers();
+    reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+    setConnectionState("connected");
+  }
   function sendAuthMessage(targetSocket) {
     if (currentToken.length === 0) {
       return true;
@@ -292,32 +366,72 @@
       return true;
     } catch (error) {
       console.error("Failed to send WebSocket auth message:", error);
+      clearConnectionTimers();
       pendingRequests.clear();
       setConnectionState("disconnected");
       targetSocket.close();
       return false;
     }
   }
-  function forwardSocketCommand(data) {
-    const request = parseBridgeRequest(data);
-    if (!request) {
+  function handleSocketMessage(data) {
+    const message = parseServerMessage(data);
+    if (!message) {
       return;
     }
-    pendingRequests.set(request.id, request);
+    confirmConnected();
+    if (message.type === "auth_ok") {
+      return;
+    }
+    pendingRequests.set(message.id, message);
     parent.postMessage(
       {
         pluginMessage: {
           type: "mcp-command",
-          requestId: request.id,
-          command: request.command,
-          payload: request.payload
+          requestId: message.id,
+          command: message.command,
+          payload: message.payload
         }
       },
       "*"
     );
   }
+  function handleSocketOpen(currentSocket) {
+    if (socket !== currentSocket || !sendAuthMessage(currentSocket)) {
+      return;
+    }
+    if (currentToken.length > 0) {
+      setConnectionState("authenticating");
+      scheduleAuthConfirmFallback(currentSocket);
+      return;
+    }
+    setConnectionState("connected");
+    scheduleBackoffReset(currentSocket);
+  }
+  function handleSocketClose(currentSocket, event) {
+    if (socket !== currentSocket) {
+      return;
+    }
+    socket = void 0;
+    clearConnectionTimers();
+    pendingRequests.clear();
+    if (event.code === WS_CLOSE_POLICY_VIOLATION) {
+      clearReconnectTimer();
+      setConnectionState("auth-error", formatAuthErrorHint(event.reason));
+      return;
+    }
+    scheduleReconnect();
+  }
+  function handleSocketError(currentSocket) {
+    if (socket !== currentSocket) {
+      return;
+    }
+    clearConnectionTimers();
+    pendingRequests.clear();
+    setConnectionState("disconnected");
+  }
   function connect(initialState = "disconnected") {
     clearReconnectTimer();
+    clearConnectionTimers();
     pendingRequests.clear();
     setConnectionState(initialState);
     const previousSocket = socket;
@@ -326,31 +440,19 @@
     const currentSocket = new WebSocket(bridgeUrl);
     socket = currentSocket;
     currentSocket.addEventListener("open", () => {
-      if (socket !== currentSocket || !sendAuthMessage(currentSocket)) {
-        return;
-      }
-      reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
-      setConnectionState("connected");
+      handleSocketOpen(currentSocket);
     });
-    currentSocket.addEventListener("close", () => {
-      if (socket !== currentSocket) {
-        return;
-      }
-      pendingRequests.clear();
-      scheduleReconnect();
+    currentSocket.addEventListener("close", (event) => {
+      handleSocketClose(currentSocket, event);
     });
     currentSocket.addEventListener("error", () => {
-      if (socket !== currentSocket) {
-        return;
-      }
-      pendingRequests.clear();
-      setConnectionState("disconnected");
+      handleSocketError(currentSocket);
     });
     currentSocket.addEventListener("message", (event) => {
       if (socket !== currentSocket) {
         return;
       }
-      forwardSocketCommand(event.data);
+      handleSocketMessage(event.data);
     });
   }
   function saveAndReconnect(rawToken) {
@@ -411,6 +513,7 @@
       );
     } catch (error) {
       console.error("Failed to send WebSocket response:", error);
+      clearConnectionTimers();
       pendingRequests.clear();
       setConnectionState("disconnected");
     }

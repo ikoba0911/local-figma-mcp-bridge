@@ -311,12 +311,18 @@ describe("Figma plugin UI bundle behavior", () => {
       type: "auth",
       token: "secret+token/1",
     });
+    assert.equal(elements.get("status").textContent, "Authenticating");
+    assert.equal(elements.get("dot").classList.contains("connected"), false);
+    assert.equal(elements.get("dot").classList.contains("reconnecting"), true);
 
     const postedBeforeAuthOk = postedToMain.length;
     socket.dispatch("message", {
       data: JSON.stringify({ type: "auth_ok" }),
     });
     assert.equal(postedToMain.length, postedBeforeAuthOk);
+    assert.equal(elements.get("status").textContent, "Connected");
+    assert.equal(elements.get("dot").classList.contains("connected"), true);
+    assert.equal(elements.get("dot").classList.contains("reconnecting"), false);
   });
 
   it("saves updated token and reconnects cleanly when token changes or is cleared", () => {
@@ -601,5 +607,194 @@ describe("Figma plugin UI bundle behavior", () => {
     assert.equal(elements.get("status").textContent, "Connected");
     assert.equal(elements.get("dot").classList.contains("connected"), true);
     assert.equal(elements.get("dot").classList.contains("reconnecting"), false);
+  });
+
+  it("stops auto-reconnect and shows auth hint on close code 1008 without flashing Connected", () => {
+    const { elements, postedToMain, socketInstances, windowObj, parentObj, advanceTimersBy } =
+      createUiHarness({ useFakeTimers: true });
+
+    windowObj.onmessage({
+      source: parentObj,
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "wrong-token" } },
+    });
+
+    const firstSocket = socketInstances[0];
+    firstSocket.readyState = 1;
+    firstSocket.dispatch("open");
+
+    assert.equal(firstSocket.sent.length, 1);
+    assert.deepEqual(JSON.parse(firstSocket.sent[0]), {
+      type: "auth",
+      token: "wrong-token",
+    });
+    assert.equal(elements.get("status").textContent, "Authenticating");
+    assert.equal(elements.get("dot").classList.contains("connected"), false);
+    assert.equal(elements.get("dot").classList.contains("reconnecting"), true);
+
+    firstSocket.readyState = 3;
+    firstSocket.dispatch("close", { code: 1008, reason: "Invalid auth token" });
+
+    assert.equal(elements.get("status").textContent, "Authentication failed");
+    assert.equal(
+      elements.get("hint").textContent,
+      "Invalid auth token. Check your bridge token and click Reconnect.",
+    );
+    assert.equal(elements.get("dot").classList.contains("connected"), false);
+    assert.equal(elements.get("dot").classList.contains("reconnecting"), false);
+
+    // Must not schedule automatic reconnects after a 1008 auth rejection.
+    advanceTimersBy(60_000);
+    assert.equal(socketInstances.length, 1);
+
+    // Updating the token saves it and resumes connecting cleanly.
+    const tokenInput = elements.get("token");
+    tokenInput.value = "valid-token";
+    tokenInput.dispatch("change");
+
+    assert.deepEqual(postedToMain[1], {
+      pluginMessage: { type: "save-bridge-token", token: "valid-token" },
+    });
+    assert.equal(socketInstances.length, 2);
+    assert.equal(elements.get("status").textContent, "Reconnecting");
+
+    const secondSocket = socketInstances[1];
+    secondSocket.readyState = 1;
+    secondSocket.dispatch("open");
+    assert.equal(elements.get("status").textContent, "Authenticating");
+    assert.deepEqual(JSON.parse(secondSocket.sent[0]), {
+      type: "auth",
+      token: "valid-token",
+    });
+
+    secondSocket.dispatch("message", {
+      data: JSON.stringify({ type: "auth_ok" }),
+    });
+    assert.equal(elements.get("status").textContent, "Connected");
+    assert.equal(elements.get("dot").classList.contains("connected"), true);
+    assert.equal(elements.get("dot").classList.contains("reconnecting"), false);
+  });
+
+  it("stops auto-reconnect on close code 1008 without a token and recovers on manual Reconnect", () => {
+    const { elements, socketInstances, windowObj, parentObj, advanceTimersBy } = createUiHarness({
+      useFakeTimers: true,
+    });
+
+    windowObj.onmessage({
+      source: parentObj,
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "" } },
+    });
+
+    const firstSocket = socketInstances[0];
+    firstSocket.readyState = 1;
+    firstSocket.dispatch("open");
+    assert.equal(elements.get("status").textContent, "Connected");
+
+    firstSocket.readyState = 3;
+    firstSocket.dispatch("close", { code: 1008, reason: "Authentication timed out" });
+
+    assert.equal(elements.get("status").textContent, "Authentication failed");
+    assert.equal(
+      elements.get("hint").textContent,
+      "Authentication timed out. Check your bridge token and click Reconnect.",
+    );
+    assert.equal(elements.get("dot").classList.contains("connected"), false);
+    assert.equal(elements.get("dot").classList.contains("reconnecting"), false);
+
+    advanceTimersBy(60_000);
+    assert.equal(socketInstances.length, 1);
+
+    const reconnectButton = elements.get("reconnect");
+    reconnectButton.dispatch("click");
+    assert.equal(socketInstances.length, 2);
+    assert.equal(elements.get("status").textContent, "Reconnecting");
+
+    const secondSocket = socketInstances[1];
+    secondSocket.readyState = 3;
+    secondSocket.dispatch("close", { code: 1008, reason: "" });
+    assert.equal(
+      elements.get("hint").textContent,
+      "Authentication failed. Check your bridge token and click Reconnect.",
+    );
+
+    advanceTimersBy(60_000);
+    assert.equal(socketInstances.length, 2);
+
+    reconnectButton.dispatch("click");
+    assert.equal(socketInstances.length, 3);
+    const thirdSocket = socketInstances[2];
+    thirdSocket.readyState = 1;
+    thirdSocket.dispatch("open");
+    assert.equal(elements.get("status").textContent, "Connected");
+    assert.equal(elements.get("dot").classList.contains("connected"), true);
+  });
+
+  it("falls back to Connected for unauthenticated servers when a stale token is configured", () => {
+    const { elements, socketInstances, windowObj, parentObj, advanceTimersBy } = createUiHarness({
+      useFakeTimers: true,
+    });
+
+    windowObj.onmessage({
+      source: parentObj,
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "stale-token" } },
+    });
+
+    const socket = socketInstances[0];
+    socket.readyState = 1;
+    socket.dispatch("open");
+    assert.equal(elements.get("status").textContent, "Authenticating");
+    assert.equal(elements.get("dot").classList.contains("connected"), false);
+
+    advanceTimersBy(249);
+    assert.equal(elements.get("status").textContent, "Authenticating");
+
+    advanceTimersBy(1);
+    assert.equal(elements.get("status").textContent, "Connected");
+    assert.equal(elements.get("dot").classList.contains("connected"), true);
+    assert.equal(elements.get("dot").classList.contains("reconnecting"), false);
+  });
+
+  it("preserves exponential backoff when sockets disconnect immediately after open", () => {
+    const { socketInstances, windowObj, parentObj, advanceTimersBy } = createUiHarness({
+      useFakeTimers: true,
+    });
+
+    windowObj.onmessage({
+      source: parentObj,
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "" } },
+    });
+
+    const firstSocket = socketInstances[0];
+    firstSocket.readyState = 1;
+    firstSocket.dispatch("open");
+    firstSocket.readyState = 3;
+    firstSocket.dispatch("close", { code: 1006 });
+
+    advanceTimersBy(500);
+    assert.equal(socketInstances.length, 2);
+
+    // Immediate close after open must not reset backoff to 500ms.
+    const secondSocket = socketInstances[1];
+    secondSocket.readyState = 1;
+    secondSocket.dispatch("open");
+    secondSocket.readyState = 3;
+    secondSocket.dispatch("close", { code: 1006 });
+
+    advanceTimersBy(999);
+    assert.equal(socketInstances.length, 2);
+    advanceTimersBy(1);
+    assert.equal(socketInstances.length, 3);
+
+    // Staying open past the stability window resets backoff back to 500ms.
+    const thirdSocket = socketInstances[2];
+    thirdSocket.readyState = 1;
+    thirdSocket.dispatch("open");
+    advanceTimersBy(1000);
+    thirdSocket.readyState = 3;
+    thirdSocket.dispatch("close", { code: 1006 });
+
+    advanceTimersBy(499);
+    assert.equal(socketInstances.length, 3);
+    advanceTimersBy(1);
+    assert.equal(socketInstances.length, 4);
   });
 });
