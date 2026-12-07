@@ -748,6 +748,151 @@ describe("MCP server WebSocket security guards", () => {
     validSocket.close();
   });
 
+  it("rejects oversized pre-auth frames without disrupting an active authenticated plugin", async () => {
+    const token = "super-secret-bridge-token-123";
+    const server = await startServer({ FIGMA_BRIDGE_TOKEN: token });
+
+    const waitForClose = (ws) =>
+      new Promise((resolve) => {
+        ws.once("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+      });
+
+    const activePlugin = await server.connectPlugin("", { headers: { Origin: "null" } });
+    const authOkPromise = new Promise((resolve) => {
+      activePlugin.once("message", (raw) => resolve(JSON.parse(raw.toString())));
+    });
+    activePlugin.send(JSON.stringify({ type: "auth", token }));
+    assert.deepEqual(await authOkPromise, { type: "auth_ok" });
+
+    const oversizedAscii = await server.connectPlugin("", { headers: { Origin: "null" } });
+    const oversizedAsciiClosed = waitForClose(oversizedAscii);
+    oversizedAscii.send(JSON.stringify({ type: "auth", token, padding: "a".repeat(4096) }));
+    const asciiClose = await oversizedAsciiClosed;
+    assert.equal(asciiClose.code, 1009);
+    assert.equal(asciiClose.reason, "Auth message too large");
+
+    // 1400 multi-byte UTF-8 characters = 4200 bytes (> 4096 byte limit, even though length < 4096).
+    const oversizedUtf8 = await server.connectPlugin("", { headers: { Origin: "null" } });
+    const oversizedUtf8Closed = waitForClose(oversizedUtf8);
+    oversizedUtf8.send("あ".repeat(1400));
+    assert.equal((await oversizedUtf8Closed).code, 1009);
+
+    assert.match(server.stderr, /pre-auth frame size \d+ bytes exceeds 4096 byte limit/i);
+
+    // Active authenticated plugin continues working and can still send payloads larger than 4 KiB.
+    const largeValue = "x".repeat(8192);
+    activePlugin.once("message", (raw) => {
+      const request = JSON.parse(raw.toString());
+      activePlugin.send(
+        JSON.stringify({
+          id: request.id,
+          type: "result",
+          payload: { fileName: "Still Active", largeValue },
+        }),
+      );
+    });
+    const fileInfo = parseToolJson(await server.callTool("figma_file_info"));
+    assert.deepEqual(fileInfo, { fileName: "Still Active", largeValue });
+
+    activePlugin.close();
+  });
+
+  it("caps concurrent pending unauthenticated connections and frees slots on close, auth, or timeout", async () => {
+    const token = "super-secret-bridge-token-123";
+    const server = await startServer({
+      FIGMA_BRIDGE_TOKEN: token,
+      FIGMA_BRIDGE_AUTH_TIMEOUT_MS: "2000",
+    });
+
+    const authenticate = async (ws) => {
+      const authOkPromise = new Promise((resolve) => {
+        ws.once("message", (raw) => resolve(JSON.parse(raw.toString())));
+      });
+      ws.send(JSON.stringify({ type: "auth", token }));
+      assert.deepEqual(await authOkPromise, { type: "auth_ok" });
+    };
+
+    // An authenticated plugin socket does not consume a pending-auth slot.
+    const activePlugin = await server.connectPlugin("", { headers: { Origin: "null" } });
+    await authenticate(activePlugin);
+
+    const pendingSockets = [];
+    for (let i = 0; i < 4; i += 1) {
+      pendingSockets.push(await server.connectPlugin("", { headers: { Origin: "null" } }));
+    }
+
+    const fifthRejection = await expectWebSocketRejection(server.wsUrl, {
+      headers: { Origin: "null" },
+    });
+    assert.equal(fifthRejection.statusCode, 429);
+    assert.match(server.stderr, /pending authentication limit \(4\) reached/i);
+
+    // Active authenticated plugin remains healthy while pending slots are full.
+    activePlugin.once("message", (raw) => {
+      const request = JSON.parse(raw.toString());
+      activePlugin.send(
+        JSON.stringify({
+          id: request.id,
+          type: "result",
+          payload: { fileName: "Active During Flood" },
+        }),
+      );
+    });
+    assert.deepEqual(parseToolJson(await server.callTool("figma_file_info")), {
+      fileName: "Active During Flood",
+    });
+
+    // Closing a pending socket frees its slot.
+    const firstClosed = new Promise((resolve) => pendingSockets[0].once("close", resolve));
+    pendingSockets[0].close();
+    await firstClosed;
+    await wait(20);
+
+    const replacementPending = await server.connectPlugin("", { headers: { Origin: "null" } });
+    pendingSockets[0] = replacementPending;
+
+    const fullAgain = await expectWebSocketRejection(server.wsUrl, {
+      headers: { Origin: "null" },
+    });
+    assert.equal(fullAgain.statusCode, 429);
+
+    // Authenticating a pending socket frees its slot for another connection.
+    await authenticate(pendingSockets[1]);
+    const freedByAuth = await server.connectPlugin("", { headers: { Origin: "null" } });
+    assert.equal(freedByAuth.readyState, WebSocket.OPEN);
+
+    // Auth timeout also frees pending slots.
+    const shortTimeoutServer = await startServer({
+      FIGMA_BRIDGE_TOKEN: token,
+      FIGMA_BRIDGE_AUTH_TIMEOUT_MS: "120",
+    });
+
+    const timedOutCloses = [];
+    for (let i = 0; i < 4; i += 1) {
+      const ws = await shortTimeoutServer.connectPlugin("", { headers: { Origin: "null" } });
+      timedOutCloses.push(
+        new Promise((resolve) => {
+          ws.once("close", (code) => resolve(code));
+        }),
+      );
+    }
+
+    const rejectedBeforeTimeout = await expectWebSocketRejection(shortTimeoutServer.wsUrl, {
+      headers: { Origin: "null" },
+    });
+    assert.equal(rejectedBeforeTimeout.statusCode, 429);
+
+    const closeCodes = await Promise.all(timedOutCloses);
+    assert.deepEqual(closeCodes, [1008, 1008, 1008, 1008]);
+
+    const postTimeoutPlugin = await shortTimeoutServer.connectPlugin("", {
+      headers: { Origin: "null" },
+    });
+    await authenticate(postTimeoutPlugin);
+    const status = parseToolJson(await shortTimeoutServer.callTool("figma_status"));
+    assert.equal(status.connected, true);
+  });
+
   it("supports deprecated ?token= query parameter for backward compatibility with stderr warning", async () => {
     const token = "super-secret-bridge-token-123";
     const server = await startServer({ FIGMA_BRIDGE_TOKEN: token });
