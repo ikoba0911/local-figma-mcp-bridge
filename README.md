@@ -47,7 +47,9 @@ Data that may be sent from Figma to the local MCP server includes:
 - Selected node metadata such as node ids, names, dimensions, positions, colors, effects, layout properties, and child hierarchy.
 - Exported selection contents as base64-encoded `SVG` or `PNG`, which may include images, text, icons, product UI, customer data, or other confidential design material.
 
-The default implementation sends this data only to a local WebSocket server at `ws://localhost:8787`. It does not send data to a remote service by itself, and the plugin manifest does not allow production network access to external domains.
+By default, the Figma plugin sends this data to the local MCP server over WebSocket at `ws://localhost:8787`. The server returns the outputs listed above to the requesting MCP client as tool results over standard input/output (stdio). Both connections are local by default, and the plugin manifest does not allow production network access to external domains.
+
+Depending on the client and its settings, it may retain tool results or include them in requests to a remote model provider. Before using confidential Figma files, verify which model provider the client uses and review the client's settings for sending and retaining tool results.
 
 Before using this with non-public design files, make sure you have permission from the file owner or organization. Do not publish exported design assets, customer work, internal UI, or file-derived sample data without explicit authorization.
 
