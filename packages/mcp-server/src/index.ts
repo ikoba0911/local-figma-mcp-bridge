@@ -213,6 +213,12 @@ function resolveBridgeToken(rawToken: string | undefined): string | undefined {
     throw new Error("FIGMA_BRIDGE_TOKEN is set but empty. Unset it or provide a non-empty token.");
   }
 
+  if (rawToken.trim() !== rawToken) {
+    throw new Error(
+      "FIGMA_BRIDGE_TOKEN must contain a non-whitespace character and have no leading or trailing whitespace.",
+    );
+  }
+
   return rawToken;
 }
 
