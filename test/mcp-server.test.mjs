@@ -145,6 +145,7 @@ function spawnServerProcess(envOverrides = {}) {
         ...envOverrides,
       },
       stdio: ["pipe", "pipe", "pipe"],
+      timeout: 5000,
     });
 
     let stdout = "";
@@ -159,7 +160,7 @@ function spawnServerProcess(envOverrides = {}) {
       stderr += chunk;
     });
 
-    child.once("exit", (code, signal) => {
+    child.once("close", (code, signal) => {
       resolve({ code, signal, stdout, stderr });
     });
   });
@@ -957,6 +958,28 @@ describe("MCP server WebSocket security guards", () => {
     assert.notEqual(result.code, 0);
     assert.match(result.stderr, /FIGMA_BRIDGE_TOKEN/i);
   });
+
+  const tokenMarker = "test-bridge-token-marker";
+  for (const [caseName, token] of [
+    ["whitespace only", " \t\n"],
+    ["leading whitespace", ` ${tokenMarker}`],
+    ["trailing whitespace", `${tokenMarker}\n`],
+  ]) {
+    it(`fails fast when FIGMA_BRIDGE_TOKEN has ${caseName}`, async () => {
+      const port = await getFreePort();
+      const result = await spawnServerProcess({
+        FIGMA_BRIDGE_HOST: "127.0.0.1",
+        FIGMA_BRIDGE_PORT: String(port),
+        FIGMA_BRIDGE_TOKEN: token,
+      });
+
+      assert.equal(result.code, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /FIGMA_BRIDGE_TOKEN.*whitespace/);
+      assert.ok(!result.stderr.includes(token));
+      assert.ok(!result.stderr.includes(tokenMarker));
+    });
+  }
 
   it("refuses non-loopback FIGMA_BRIDGE_HOST by default and warns when opted in", async () => {
     const port = await getFreePort();
