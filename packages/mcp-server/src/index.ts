@@ -44,6 +44,8 @@ const MAX_PENDING_UNAUTH_CONNECTIONS = 4;
 const WS_CLOSE_NORMAL = 1000;
 const WS_CLOSE_POLICY_VIOLATION = 1008;
 const WS_CLOSE_MESSAGE_TOO_BIG = 1009;
+const WS_CLOSE_TRY_AGAIN_LATER = 1013;
+const REJECTED_SOCKET_CLOSE_TIMEOUT_MS = 500;
 const DEFAULT_BRIDGE_HOST = "localhost";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const TOKEN_QUERY_PARAM = "token";
@@ -249,7 +251,7 @@ function terminatePluginSocket(socket: WebSocket, reason: string): void {
     pluginSocket = undefined;
   }
   rejectPendingRequests(reason, socket);
-  if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+  if (socket.readyState !== WebSocket.CLOSED) {
     socket.terminate();
   }
 }
@@ -367,6 +369,13 @@ function closeRejectedSocket(
 ): void {
   try {
     if (socket.readyState === WebSocket.OPEN) {
+      const timer = setTimeout(() => {
+        socket.terminate();
+      }, REJECTED_SOCKET_CLOSE_TIMEOUT_MS);
+      timer.unref();
+      socket.once("close", () => {
+        clearTimeout(timer);
+      });
       socket.close(code, reason);
     } else if (socket.readyState === WebSocket.CONNECTING) {
       socket.terminate();
@@ -662,6 +671,12 @@ function handleSessionMessage(session: ConnectionSession, raw: RawData, isBinary
 }
 
 function handlePluginConnection(socket: WebSocket, request: IncomingMessage): void {
+  socket.on("error", (error) => {
+    const message = formatError(error);
+    logError(`Plugin WebSocket error: ${message}`);
+    terminatePluginSocket(socket, `Figma plugin WebSocket error: ${message}`);
+  });
+
   if (shutdownPromise) {
     socket.terminate();
     return;
@@ -672,7 +687,7 @@ function handlePluginConnection(socket: WebSocket, request: IncomingMessage): vo
     logError(
       `Rejected WebSocket connection: pending authentication limit (${String(MAX_PENDING_UNAUTH_CONNECTIONS)}) reached.`,
     );
-    closeRejectedSocket(socket, "Too many pending auth connections");
+    closeRejectedSocket(socket, "Too many pending auth connections", WS_CLOSE_TRY_AGAIN_LATER);
     return;
   }
 
@@ -698,12 +713,6 @@ function handlePluginConnection(socket: WebSocket, request: IncomingMessage): vo
   });
   socket.on("message", (raw, isBinary) => {
     handleSessionMessage(session, raw, isBinary);
-  });
-  socket.on("error", (error) => {
-    settleSessionAuth(session);
-    const message = formatError(error);
-    logError(`Plugin WebSocket error: ${message}`);
-    terminatePluginSocket(socket, `Figma plugin WebSocket error: ${message}`);
   });
   socket.on("close", (code, reason) => {
     settleSessionAuth(session);
