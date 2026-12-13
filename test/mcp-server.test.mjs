@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import net from "node:net";
 import { dirname, join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -746,6 +747,34 @@ describe("MCP server WebSocket security guards", () => {
     assert.deepEqual(fileInfo, { fileName: "Authed File" });
 
     validSocket.close();
+  });
+
+  it("terminates a rejected peer that ignores the close handshake and keeps serving the plugin", async () => {
+    const token = "test-bridge-token";
+    const server = await startServer({
+      FIGMA_BRIDGE_TOKEN: token,
+      FIGMA_BRIDGE_AUTH_TIMEOUT_MS: "200",
+    });
+    const active = await server.connectPlugin();
+    const authenticated = once(active, "message");
+    active.send(JSON.stringify({ type: "auth", token }));
+    const [reply] = await authenticated;
+    assert.deepEqual(JSON.parse(reply.toString()), { type: "auth_ok" });
+
+    const silent = await connectSilentWebSocket(server.port);
+    try {
+      await once(silent, "close", { signal: AbortSignal.timeout(3000) });
+      assert.match(server.stderr, /authentication timed out/i);
+      active.once("message", (raw) => {
+        const { id } = JSON.parse(raw.toString());
+        active.send(JSON.stringify({ id, type: "result", payload: { fileName: "Still active" } }));
+      });
+      assert.deepEqual(parseToolJson(await server.callTool("figma_file_info")), {
+        fileName: "Still active",
+      });
+    } finally {
+      silent.destroy();
+    }
   });
 
   it("rejects oversized pre-auth frames without disrupting an active authenticated plugin", async () => {
