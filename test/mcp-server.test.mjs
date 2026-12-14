@@ -990,6 +990,28 @@ describe("MCP server WebSocket security guards", () => {
     validSocket.close();
   });
 
+  it("fails fast when the WebSocket bridge port is already in use", async (t) => {
+    const listener = net.createServer();
+    t.after(() => new Promise((resolve) => listener.close(resolve)));
+    listener.listen(0, "127.0.0.1");
+    await once(listener, "listening");
+    const { port } = listener.address();
+    const token = "occupied-port-test-token";
+
+    const result = await spawnServerProcess({
+      FIGMA_BRIDGE_HOST: "127.0.0.1",
+      FIGMA_BRIDGE_PORT: String(port),
+      FIGMA_BRIDGE_TOKEN: token,
+    });
+
+    assert.equal(result.code, 1);
+    assert.equal(result.signal, null);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /WebSocket.*EADDRINUSE/);
+    assert.ok(result.stderr.includes(`127.0.0.1:${port}`));
+    assert.ok(!result.stderr.includes(token));
+  });
+
   it("fails fast when FIGMA_BRIDGE_TOKEN is set to an empty string", async () => {
     const port = await getFreePort();
     const result = await spawnServerProcess({
