@@ -219,6 +219,13 @@ function resolveBridgeToken(rawToken: string | undefined): string | undefined {
     );
   }
 
+  const authMessage = JSON.stringify({ type: "auth", token: rawToken });
+  if (Buffer.byteLength(authMessage, "utf8") > MAX_PRE_AUTH_MESSAGE_BYTES) {
+    throw new Error(
+      `FIGMA_BRIDGE_TOKEN produces an auth message larger than ${String(MAX_PRE_AUTH_MESSAGE_BYTES)} bytes. Use a shorter token.`,
+    );
+  }
+
   return rawToken;
 }
 
