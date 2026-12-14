@@ -728,6 +728,63 @@ describe("Figma plugin UI bundle behavior", () => {
     assert.equal(elements.get("dot").classList.contains("connected"), true);
   });
 
+  it("stops auto-reconnecting on close code 1009 during authentication", () => {
+    const { elements, socketInstances, windowObj, parentObj, advanceTimersBy } = createUiHarness({
+      useFakeTimers: true,
+    });
+
+    windowObj.onmessage({
+      source: parentObj,
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "x".repeat(4096) } },
+    });
+
+    const socket = socketInstances[0];
+    socket.readyState = 1;
+    socket.dispatch("open");
+    assert.equal(elements.get("status").textContent, "Authenticating");
+
+    socket.readyState = 3;
+    socket.dispatch("close", { code: 1009, reason: "Auth message too large" });
+
+    assert.equal(elements.get("status").textContent, "Authentication failed");
+    assert.equal(
+      elements.get("hint").textContent,
+      "Auth message too large. Check your bridge token and click Reconnect.",
+    );
+    advanceTimersBy(60_000);
+    assert.equal(socketInstances.length, 1);
+
+    elements.get("reconnect").dispatch("click");
+    assert.equal(socketInstances.length, 2);
+    assert.equal(elements.get("status").textContent, "Reconnecting");
+  });
+
+  it("reconnects with backoff on close code 1009 after authentication", () => {
+    const { elements, socketInstances, windowObj, parentObj, advanceTimersBy } = createUiHarness({
+      useFakeTimers: true,
+    });
+
+    windowObj.onmessage({
+      source: parentObj,
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "valid-token" } },
+    });
+
+    const socket = socketInstances[0];
+    socket.readyState = 1;
+    socket.dispatch("open");
+    socket.dispatch("message", { data: JSON.stringify({ type: "auth_ok" }) });
+    assert.equal(elements.get("status").textContent, "Connected");
+
+    socket.readyState = 3;
+    socket.dispatch("close", { code: 1009, reason: "Message too large" });
+
+    assert.equal(elements.get("status").textContent, "Reconnecting");
+    advanceTimersBy(499);
+    assert.equal(socketInstances.length, 1);
+    advanceTimersBy(1);
+    assert.equal(socketInstances.length, 2);
+  });
+
   it("falls back to Connected for unauthenticated servers when a stale token is configured", () => {
     const { elements, socketInstances, windowObj, parentObj, advanceTimersBy } = createUiHarness({
       useFakeTimers: true,

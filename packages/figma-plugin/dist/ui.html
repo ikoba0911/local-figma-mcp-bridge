@@ -147,6 +147,7 @@
   // src/ui.ts
   var bridgeUrl = "ws://localhost:8787";
   var WS_CLOSE_POLICY_VIOLATION = 1008;
+  var WS_CLOSE_MESSAGE_TOO_BIG = 1009;
   var INITIAL_RECONNECT_DELAY_MS = 500;
   var MAX_RECONNECT_DELAY_MS = 5e3;
   var STARTUP_TOKEN_TIMEOUT_MS = 150;
@@ -196,6 +197,7 @@
   var toggleTokenButton = requireElement("toggle-token");
   var reconnectButton = requireElement("reconnect");
   var socket;
+  var connectionState = "disconnected";
   var reconnectTimer;
   var initialConnectTimer;
   var authConfirmTimer;
@@ -273,6 +275,7 @@
     return response;
   }
   function setConnectionState(state, hintOverride) {
+    connectionState = state;
     const { status, hint } = CONNECTION_UI[state];
     statusEl.textContent = status;
     hintEl.textContent = hintOverride != null ? hintOverride : hint;
@@ -414,7 +417,7 @@
     socket = void 0;
     clearConnectionTimers();
     pendingRequests.clear();
-    if (event.code === WS_CLOSE_POLICY_VIOLATION) {
+    if (event.code === WS_CLOSE_POLICY_VIOLATION || event.code === WS_CLOSE_MESSAGE_TOO_BIG && connectionState === "authenticating") {
       clearReconnectTimer();
       setConnectionState("auth-error", formatAuthErrorHint(event.reason));
       return;

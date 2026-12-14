@@ -981,6 +981,38 @@ describe("MCP server WebSocket security guards", () => {
     });
   }
 
+  for (const [caseName, suffix] of [
+    ["multibyte characters", "界".repeat(1400)],
+    ["JSON escapes", '"'.repeat(2100)],
+  ]) {
+    it(`fails fast when FIGMA_BRIDGE_TOKEN exceeds the auth limit with ${caseName}`, async () => {
+      const token = tokenMarker + suffix;
+      const result = await spawnServerProcess({
+        FIGMA_BRIDGE_HOST: "127.0.0.1",
+        FIGMA_BRIDGE_PORT: String(await getFreePort()),
+        FIGMA_BRIDGE_TOKEN: token,
+      });
+
+      assert.equal(result.code, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /FIGMA_BRIDGE_TOKEN.*auth message.*4096 bytes/);
+      assert.ok(!result.stderr.includes(tokenMarker));
+    });
+  }
+
+  it("authenticates with a serialized token at the pre-auth byte limit", async () => {
+    const emptyAuth = JSON.stringify({ type: "auth", token: "" });
+    const token = "x".repeat(4096 - Buffer.byteLength(emptyAuth, "utf8"));
+    const server = await startServer({ FIGMA_BRIDGE_TOKEN: token });
+    const socket = await server.connectPlugin();
+    const authOk = new Promise((resolve) => {
+      socket.once("message", (raw) => resolve(JSON.parse(raw.toString())));
+    });
+
+    socket.send(JSON.stringify({ type: "auth", token }));
+    assert.deepEqual(await authOk, { type: "auth_ok" });
+  });
+
   it("refuses non-loopback FIGMA_BRIDGE_HOST by default and warns when opted in", async () => {
     const port = await getFreePort();
     const refused = await spawnServerProcess({
