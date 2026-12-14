@@ -1,4 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { once } from "node:events";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -259,14 +260,6 @@ const wss = new WebSocketServer({
     port,
     maxPayload: MAX_WS_PAYLOAD_BYTES,
     verifyClient,
-});
-wss.on("error", (error) => {
-    const code = error.code;
-    if (code === "EADDRINUSE") {
-        logError(`WebSocket bridge port ${String(port)} on ${host} is already in use (EADDRINUSE). Set FIGMA_BRIDGE_PORT to an available port.`);
-        return;
-    }
-    logError(`WebSocket server error on ${host}:${String(port)}: ${formatError(error)}`);
 });
 function closeRejectedSocket(socket, reason, code = WS_CLOSE_POLICY_VIOLATION) {
     try {
@@ -690,6 +683,19 @@ process.once("SIGINT", handleSigint);
 process.once("SIGTERM", handleSigterm);
 process.stdin.once("end", handleStdinClose);
 process.stdin.once("close", handleStdinClose);
+try {
+    await once(wss, "listening");
+}
+catch (error) {
+    const code = error.code;
+    const hint = code === "EADDRINUSE" ? " Set FIGMA_BRIDGE_PORT to an available port." : "";
+    logError(`Failed to start WebSocket bridge on ${host}:${String(port)}: ${formatError(error)}.${hint}`);
+    await shutdown("startup failure");
+    process.exit(1);
+}
+wss.on("error", (error) => {
+    logError(`WebSocket server error on ${host}:${String(port)}: ${formatError(error)}`);
+});
 try {
     await server.connect(transport);
 }
