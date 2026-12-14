@@ -13,13 +13,6 @@ interface BridgeRequest {
   payload?: unknown;
 }
 
-interface BridgeResponse {
-  id: string;
-  type: "result" | "error";
-  payload?: unknown;
-  error?: string;
-}
-
 interface PendingRequest {
   socket: WebSocket;
   resolve: (value: unknown) => void;
@@ -544,9 +537,24 @@ function parseJsonObject(raw: RawData): Record<string, unknown> | undefined {
   return parsed as Record<string, unknown>;
 }
 
-function handleAuthenticatedMessage(socket: WebSocket, raw: RawData, onActivity: () => void): void {
-  const parsed = parseJsonObject(raw);
-  if (!parsed) {
+function pluginResponseError(error: unknown): Error {
+  const message =
+    typeof error === "string" && error.length > 0 ? error : "Figma plugin returned an error.";
+  return new Error(message);
+}
+
+function handleAuthenticatedMessage(
+  socket: WebSocket,
+  raw: RawData,
+  isBinary: boolean,
+  onActivity: () => void,
+): void {
+  if (isBinary) {
+    return;
+  }
+
+  const response = parseJsonObject(raw);
+  if (!response) {
     return;
   }
 
@@ -555,7 +563,6 @@ function handleAuthenticatedMessage(socket: WebSocket, raw: RawData, onActivity:
     lastPluginSeenAt = new Date().toISOString();
   }
 
-  const response = parsed as Partial<BridgeResponse>;
   if (
     (response.type !== "result" && response.type !== "error") ||
     typeof response.id !== "string"
@@ -572,7 +579,7 @@ function handleAuthenticatedMessage(socket: WebSocket, raw: RawData, onActivity:
   pending.delete(response.id);
 
   if (response.type === "error") {
-    entry.reject(new Error(response.error ?? "Figma plugin returned an error."));
+    entry.reject(pluginResponseError(response.error));
   } else {
     entry.resolve(response.payload);
   }
@@ -662,7 +669,7 @@ function activateSessionSocket(session: ConnectionSession): void {
 
 function handleSessionMessage(session: ConnectionSession, raw: RawData, isBinary: boolean): void {
   if (session.isAuthenticated) {
-    handleAuthenticatedMessage(session.socket, raw, () => {
+    handleAuthenticatedMessage(session.socket, raw, isBinary, () => {
       session.isAlive = true;
     });
     return;
@@ -789,7 +796,7 @@ function asText(value: unknown): { content: { type: "text"; text: string }[] } {
     content: [
       {
         type: "text" as const,
-        text: typeof value === "string" ? value : JSON.stringify(value, null, 2),
+        text: typeof value === "string" ? value : JSON.stringify(value, null, 2) || "null",
       },
     ],
   };

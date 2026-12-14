@@ -399,16 +399,22 @@ function parseJsonObject(raw) {
     }
     return parsed;
 }
-function handleAuthenticatedMessage(socket, raw, onActivity) {
-    const parsed = parseJsonObject(raw);
-    if (!parsed) {
+function pluginResponseError(error) {
+    const message = typeof error === "string" && error.length > 0 ? error : "Figma plugin returned an error.";
+    return new Error(message);
+}
+function handleAuthenticatedMessage(socket, raw, isBinary, onActivity) {
+    if (isBinary) {
+        return;
+    }
+    const response = parseJsonObject(raw);
+    if (!response) {
         return;
     }
     onActivity();
     if (pluginSocket === socket) {
         lastPluginSeenAt = new Date().toISOString();
     }
-    const response = parsed;
     if ((response.type !== "result" && response.type !== "error") ||
         typeof response.id !== "string") {
         return;
@@ -420,7 +426,7 @@ function handleAuthenticatedMessage(socket, raw, onActivity) {
     clearTimeout(entry.timeout);
     pending.delete(response.id);
     if (response.type === "error") {
-        entry.reject(new Error(response.error ?? "Figma plugin returned an error."));
+        entry.reject(pluginResponseError(response.error));
     }
     else {
         entry.resolve(response.payload);
@@ -477,7 +483,7 @@ function activateSessionSocket(session) {
 }
 function handleSessionMessage(session, raw, isBinary) {
     if (session.isAuthenticated) {
-        handleAuthenticatedMessage(session.socket, raw, () => {
+        handleAuthenticatedMessage(session.socket, raw, isBinary, () => {
             session.isAlive = true;
         });
         return;
@@ -584,7 +590,7 @@ function asText(value) {
         content: [
             {
                 type: "text",
-                text: typeof value === "string" ? value : JSON.stringify(value, null, 2),
+                text: typeof value === "string" ? value : JSON.stringify(value, null, 2) || "null",
             },
         ],
     };

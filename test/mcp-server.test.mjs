@@ -546,6 +546,49 @@ describe("MCP server WebSocket bridge integration", () => {
     assert.match(response.result.content[0].text, /Select at least one node/);
   });
 
+  it("ignores binary plugin responses and accepts the subsequent text response", async () => {
+    const server = await startServer();
+    const plugin = await server.connectPlugin();
+
+    plugin.once("message", (raw) => {
+      const { id } = JSON.parse(raw.toString());
+      plugin.send(JSON.stringify({ id, type: "result", payload: "binary" }), { binary: true });
+      plugin.send(JSON.stringify({ id, type: "result", payload: "text" }));
+    });
+
+    const response = await server.callTool("figma_get_selection", {});
+    assert.deepEqual(response.result?.content, [{ type: "text", text: "text" }]);
+  });
+
+  it("returns valid MCP text when the plugin omits the result payload", async () => {
+    const server = await startServer();
+    const plugin = await server.connectPlugin();
+
+    plugin.once("message", (raw) => {
+      const { id } = JSON.parse(raw.toString());
+      plugin.send(JSON.stringify({ id, type: "result" }));
+    });
+
+    const response = await server.callTool("figma_get_selection", {});
+    assert.deepEqual(response.result?.content, [{ type: "text", text: "null" }]);
+  });
+
+  it("uses the fallback for missing, empty, or non-string plugin errors", async () => {
+    const server = await startServer();
+    const plugin = await server.connectPlugin();
+
+    for (const error of [undefined, "", 123, { detail: "unexpected object" }]) {
+      plugin.once("message", (raw) => {
+        const { id } = JSON.parse(raw.toString());
+        plugin.send(JSON.stringify({ id, type: "error", error }));
+      });
+
+      const response = await server.callTool("figma_get_selection", {});
+      assert.equal(response.result?.isError, true);
+      assert.equal(response.result.content[0].text, "Figma plugin returned an error.");
+    }
+  });
+
   it("rejects invalid tool arguments via schema validation", async () => {
     const server = await startServer();
 
