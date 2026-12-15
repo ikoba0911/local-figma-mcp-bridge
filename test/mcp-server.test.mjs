@@ -1193,6 +1193,20 @@ describe("MCP server WebSocket security guards", () => {
     assert.match(invalidAuthTimeout.stderr, /FIGMA_BRIDGE_AUTH_TIMEOUT_MS/);
   });
 
+  for (const envName of ["FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS", "FIGMA_BRIDGE_AUTH_TIMEOUT_MS"]) {
+    it(`fails fast with clean stdout when ${envName} exceeds the Node.js timer limit`, async () => {
+      const result = await spawnServerProcess({
+        FIGMA_BRIDGE_HOST: "127.0.0.1",
+        FIGMA_BRIDGE_PORT: String(await getFreePort()),
+        [envName]: "2147483648",
+      });
+
+      assert.equal(result.code, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, new RegExp(`Invalid ${envName} "2147483648".*2147483647`));
+    });
+  }
+
   it("fails fast with clean stdout when FIGMA_BRIDGE_PORT is invalid", async () => {
     for (const invalidPort of ["abc", "0", "65536", "-1", ""]) {
       const result = await spawnServerProcess({
