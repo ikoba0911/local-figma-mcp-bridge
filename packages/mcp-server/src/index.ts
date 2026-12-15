@@ -39,7 +39,7 @@ const WS_CLOSE_NORMAL = 1000;
 const WS_CLOSE_POLICY_VIOLATION = 1008;
 const WS_CLOSE_MESSAGE_TOO_BIG = 1009;
 const WS_CLOSE_TRY_AGAIN_LATER = 1013;
-const REJECTED_SOCKET_CLOSE_TIMEOUT_MS = 500;
+const SOCKET_CLOSE_TIMEOUT_MS = 500;
 const DEFAULT_BRIDGE_HOST = "localhost";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const TOKEN_QUERY_PARAM = "token";
@@ -275,19 +275,6 @@ function rejectPendingRequests(reason: string, targetSocket?: WebSocket): void {
   }
 }
 
-function closeSupersededSocket(socket: WebSocket): void {
-  try {
-    if (socket.readyState === WebSocket.OPEN) {
-      socket.close(WS_CLOSE_NORMAL, "Replaced by a newer plugin connection");
-    } else if (socket.readyState === WebSocket.CONNECTING) {
-      socket.terminate();
-    }
-  } catch (error) {
-    logError(`Failed to close superseded plugin socket cleanly: ${formatError(error)}`);
-    socket.terminate();
-  }
-}
-
 function sha256(value: string): Buffer {
   return createHash("sha256").update(value).digest();
 }
@@ -357,7 +344,7 @@ const wss = new WebSocketServer({
   verifyClient,
 });
 
-function closeRejectedSocket(
+function closeSocketWithTimeout(
   socket: WebSocket,
   reason: string,
   code = WS_CLOSE_POLICY_VIOLATION,
@@ -366,7 +353,7 @@ function closeRejectedSocket(
     if (socket.readyState === WebSocket.OPEN) {
       const timer = setTimeout(() => {
         socket.terminate();
-      }, REJECTED_SOCKET_CLOSE_TIMEOUT_MS);
+      }, SOCKET_CLOSE_TIMEOUT_MS);
       timer.unref();
       socket.once("close", () => {
         clearTimeout(timer);
@@ -376,7 +363,7 @@ function closeRejectedSocket(
       socket.terminate();
     }
   } catch (error) {
-    logError(`Failed to close rejected WebSocket cleanly: ${formatError(error)}`);
+    logError(`Failed to close WebSocket cleanly: ${formatError(error)}`);
     socket.terminate();
   }
 }
@@ -442,7 +429,11 @@ function activatePluginSocket(
       "Figma plugin connection was replaced by a new connection.",
       previousSocket,
     );
-    closeSupersededSocket(previousSocket);
+    closeSocketWithTimeout(
+      previousSocket,
+      "Replaced by a newer plugin connection",
+      WS_CLOSE_NORMAL,
+    );
   }
 
   startHeartbeat(socket, getIsAlive, resetIsAlive);
@@ -458,13 +449,13 @@ function parsePreAuthMessage(
     logError(
       `Rejected WebSocket connection: pre-auth frame size ${String(byteLength)} bytes exceeds ${String(MAX_PRE_AUTH_MESSAGE_BYTES)} byte limit.`,
     );
-    closeRejectedSocket(socket, "Auth message too large", WS_CLOSE_MESSAGE_TOO_BIG);
+    closeSocketWithTimeout(socket, "Auth message too large", WS_CLOSE_MESSAGE_TOO_BIG);
     return undefined;
   }
 
   if (isBinary) {
     logError("Rejected WebSocket connection: expected JSON auth message.");
-    closeRejectedSocket(socket, "Authentication required");
+    closeSocketWithTimeout(socket, "Authentication required");
     return undefined;
   }
 
@@ -473,13 +464,13 @@ function parsePreAuthMessage(
     parsedAuth = JSON.parse(rawDataToString(raw));
   } catch {
     logError("Rejected WebSocket connection: malformed JSON auth message.");
-    closeRejectedSocket(socket, "Malformed auth message");
+    closeSocketWithTimeout(socket, "Malformed auth message");
     return undefined;
   }
 
   if (!parsedAuth || typeof parsedAuth !== "object") {
     logError("Rejected WebSocket connection: invalid auth message payload.");
-    closeRejectedSocket(socket, "Invalid auth message");
+    closeSocketWithTimeout(socket, "Invalid auth message");
     return undefined;
   }
 
@@ -494,7 +485,7 @@ function authenticateSocketMessage(socket: WebSocket, raw: RawData, isBinary: bo
 
   if (authMessage.type !== "auth") {
     logError("Rejected WebSocket connection: expected initial auth message.");
-    closeRejectedSocket(socket, "Authentication required");
+    closeSocketWithTimeout(socket, "Authentication required");
     return false;
   }
 
@@ -504,7 +495,7 @@ function authenticateSocketMessage(socket: WebSocket, raw: RawData, isBinary: bo
     !isTokenMatch(authMessage.token, bridgeToken)
   ) {
     logError("Rejected WebSocket connection with an invalid auth token.");
-    closeRejectedSocket(socket, "Invalid auth token");
+    closeSocketWithTimeout(socket, "Invalid auth token");
     return false;
   }
 
@@ -538,7 +529,7 @@ function handleAuthenticatedMessage(
   isBinary: boolean,
   onActivity: () => void,
 ): void {
-  if (isBinary) {
+  if (socket !== pluginSocket || isBinary) {
     return;
   }
 
@@ -548,9 +539,7 @@ function handleAuthenticatedMessage(
   }
 
   onActivity();
-  if (pluginSocket === socket) {
-    lastPluginSeenAt = new Date().toISOString();
-  }
+  lastPluginSeenAt = new Date().toISOString();
 
   if (
     (response.type !== "result" && response.type !== "error") ||
@@ -585,7 +574,7 @@ function startAuthTimeout(
     }
     markSettled();
     logError("Rejected WebSocket connection: authentication timed out.");
-    closeRejectedSocket(socket, "Authentication timed out");
+    closeSocketWithTimeout(socket, "Authentication timed out");
   }, authTimeoutMs);
   timer.unref();
   return timer;
@@ -696,7 +685,7 @@ function handlePluginConnection(socket: WebSocket, request: IncomingMessage): vo
     logError(
       `Rejected WebSocket connection: pending authentication limit (${String(MAX_PENDING_UNAUTH_CONNECTIONS)}) reached.`,
     );
-    closeRejectedSocket(socket, "Too many pending auth connections", WS_CLOSE_TRY_AGAIN_LATER);
+    closeSocketWithTimeout(socket, "Too many pending auth connections", WS_CLOSE_TRY_AGAIN_LATER);
     return;
   }
 

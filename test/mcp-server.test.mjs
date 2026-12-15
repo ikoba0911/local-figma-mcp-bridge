@@ -437,6 +437,38 @@ describe("MCP server WebSocket bridge integration", () => {
     assert.equal(status.connected, true);
   });
 
+  it("terminates a superseded peer that ignores the close handshake", async () => {
+    const server = await startServer();
+    const silent = await connectSilentWebSocket(server.port);
+    try {
+      const closed = once(silent, "close", { signal: AbortSignal.timeout(3000) });
+      await Promise.all([closed, server.connectPlugin()]);
+    } finally {
+      silent.destroy();
+    }
+  });
+
+  it("serves the replacement when the old peer sends a late result", async () => {
+    const server = await startServer();
+    const old = await server.connectPlugin();
+    old.pause();
+    try {
+      const active = await server.connectPlugin();
+      const command = once(active, "message");
+      const response = server.callTool("figma_file_info");
+      const [raw] = await command;
+      const { id } = JSON.parse(raw.toString());
+      old.send(JSON.stringify({ id, type: "result", payload: { fileName: "Old" } }));
+      const closed = once(old, "close", { signal: AbortSignal.timeout(3000) });
+      old.resume();
+      await closed;
+      active.send(JSON.stringify({ id, type: "result", payload: { fileName: "Active" } }));
+      assert.deepEqual(parseToolJson(await response), { fileName: "Active" });
+    } finally {
+      old.resume();
+    }
+  });
+
   it("rejects in-flight requests with close details when the plugin disconnects mid-flight", async () => {
     const server = await startServer();
     const plugin = await server.connectPlugin();
