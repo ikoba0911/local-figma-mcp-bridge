@@ -71,8 +71,16 @@ describe("build artifacts and Figma plugin manifest invariants", () => {
       uiHtml.includes("connect-src ws://localhost:* ws://127.0.0.1:* ws://[::1]:*"),
       "dist/ui.html CSP must allow loopback WebSocket connections",
     );
-    assert.ok(uiHtml.includes('id="status"'));
-    assert.ok(uiHtml.includes('id="dot"'));
+    assert.match(uiHtml, /<html\b[^>]*\slang="en"/);
+    assert.match(uiHtml, /<span\b(?=[^>]*\sid="dot")(?=[^>]*\saria-hidden="true")[^>]*>/);
+    for (const id of ["status", "hint"]) {
+      assert.match(
+        uiHtml,
+        new RegExp(
+          `<[^>]+(?=[^>]*\\sid="${id}")(?=[^>]*\\srole="status")(?=[^>]*\\saria-atomic="true")[^>]*>`,
+        ),
+      );
+    }
     assert.ok(uiHtml.includes('id="url"'));
     assert.ok(uiHtml.includes('id="token"'));
     assert.ok(uiHtml.includes('id="toggle-token"'));
