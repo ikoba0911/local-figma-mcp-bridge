@@ -29,6 +29,7 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const MIN_HEARTBEAT_INTERVAL_MS = 1;
 const DEFAULT_AUTH_TIMEOUT_MS = 5_000;
 const MIN_AUTH_TIMEOUT_MS = 1;
+const MAX_NODE_TIMER_DELAY_MS = 2_147_483_647;
 // 16 MiB allows large base64-encoded SVG/PNG exports while bounding memory usage.
 const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
 // 4 KiB is ample for an initial auth message while bounding pre-auth memory and CPU.
@@ -114,16 +115,15 @@ function parsePositiveIntEnv(
   }
 
   const trimmed = rawValue.trim();
-  if (!/^\d+$/.test(trimmed)) {
-    throw new Error(
-      `Invalid ${envName} "${rawValue}": expected a positive integer in milliseconds.`,
-    );
-  }
-
   const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed) || parsed < minValue) {
+  if (
+    !/^\d+$/.test(trimmed) ||
+    !Number.isSafeInteger(parsed) ||
+    parsed < minValue ||
+    parsed > MAX_NODE_TIMER_DELAY_MS
+  ) {
     throw new Error(
-      `Invalid ${envName} "${rawValue}": expected a positive integer in milliseconds.`,
+      `Invalid ${envName} "${rawValue}": expected an integer between ${String(minValue)} and ${String(MAX_NODE_TIMER_DELAY_MS)} milliseconds.`,
     );
   }
 
