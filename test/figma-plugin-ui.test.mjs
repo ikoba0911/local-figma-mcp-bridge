@@ -378,73 +378,123 @@ describe("Figma plugin UI bundle behavior", () => {
     assert.equal(socketInstances[2].sent.length, 0);
   });
 
-  it("handles synchronous socket.send failures without throwing and resets UI state", () => {
-    const { elements, postedToMain, socketInstances, consoleErrors, windowObj, parentObj } =
-      createUiHarness();
+  for (const failure of ["send", "serialization"]) {
+    it(`reconnects after a response ${failure} failure and ignores stale work`, () => {
+      const {
+        elements,
+        postedToMain,
+        socketInstances,
+        consoleErrors,
+        windowObj,
+        parentObj,
+        advanceTimersBy,
+      } = createUiHarness({ useFakeTimers: true });
+
+      const postFromMain = (pluginMessage) =>
+        windowObj.onmessage({ source: parentObj, data: { pluginMessage } });
+      postFromMain({ type: "bridge-token-loaded", token: "" });
+
+      const socket = socketInstances[0];
+      socket.readyState = 1;
+      socket.dispatch("open");
+      assert.equal(elements.get("status").textContent, "Connected");
+
+      const receiveCommand = (id) =>
+        socket.dispatch("message", {
+          data: JSON.stringify({ id, type: "command", command: "getFileInfo" }),
+        });
+      receiveCommand("req-1");
+      receiveCommand("req-2");
+      assert.equal(postedToMain.length, 3);
+
+      let payload = { ok: true };
+      if (failure === "send") {
+        socket.send = () => {
+          throw new Error("socket send failed");
+        };
+      } else {
+        payload = {
+          toJSON() {
+            throw new Error("response serialization failed");
+          },
+        };
+      }
+
+      postFromMain({ type: "mcp-result", requestId: "req-1", payload });
+      assert.equal(socket.closed, true);
+      assert.equal(consoleErrors.length, 1);
+      assert.equal(elements.get("status").textContent, "Reconnecting");
+      assert.equal(elements.get("dot").classList.contains("connected"), false);
+
+      socket.dispatch("open");
+      socket.dispatch("error");
+      socket.dispatch("close", { code: 1008, reason: "Stale close" });
+      receiveCommand("stale");
+      assert.equal(postedToMain.length, 3);
+      assert.equal(elements.get("status").textContent, "Reconnecting");
+
+      advanceTimersBy(499);
+      assert.equal(socketInstances.length, 1);
+      advanceTimersBy(1);
+      assert.equal(socketInstances.length, 2);
+
+      const replacement = socketInstances[1];
+      replacement.readyState = 1;
+      replacement.dispatch("open");
+      postFromMain({ type: "mcp-result", requestId: "req-2", payload: { ok: true } });
+      assert.equal(replacement.sent.length, 0);
+      assert.equal(elements.get("status").textContent, "Connected");
+    });
+  }
+
+  it("backs off after auth send failures even if closing throws or emits no close event", () => {
+    const { elements, socketInstances, consoleErrors, windowObj, parentObj, advanceTimersBy } =
+      createUiHarness({ useFakeTimers: true });
 
     windowObj.onmessage({
       source: parentObj,
-      data: { pluginMessage: { type: "bridge-token-loaded", token: "" } },
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "test-token" } },
     });
 
-    const socket = socketInstances[0];
-    socket.readyState = 1;
-    socket.dispatch("open");
-    assert.equal(elements.get("status").textContent, "Connected");
-    assert.equal(elements.get("dot").classList.contains("connected"), true);
-
-    socket.dispatch("message", {
-      data: JSON.stringify({
-        id: "req-1",
-        type: "command",
-        command: "getFileInfo",
-      }),
-    });
-    socket.dispatch("message", {
-      data: JSON.stringify({
-        id: "req-2",
-        type: "command",
-        command: "getFileInfo",
-      }),
-    });
-    assert.equal(postedToMain.length, 3);
-
-    let sendAttempts = 0;
-    socket.send = () => {
-      sendAttempts += 1;
-      throw new Error("socket send failed");
+    const failAuth = (socket) => {
+      socket.readyState = 1;
+      socket.send = () => {
+        throw new Error("auth send failed");
+      };
+      socket.dispatch("open");
+      assert.equal(elements.get("status").textContent, "Reconnecting");
     };
 
-    assert.doesNotThrow(() => {
-      windowObj.onmessage({
-        source: parentObj,
-        data: {
-          pluginMessage: {
-            type: "mcp-result",
-            requestId: "req-1",
-            payload: { ok: true },
-          },
-        },
-      });
-    });
+    const first = socketInstances[0];
+    let closeAttempts = 0;
+    first.close = () => {
+      closeAttempts += 1;
+      first.dispatch("close", { code: 1008, reason: "Stale close" });
+      throw new Error("socket close failed");
+    };
+    failAuth(first);
+    assert.equal(closeAttempts, 1);
+    assert.equal(consoleErrors.length, 2);
 
-    assert.equal(sendAttempts, 1);
-    assert.equal(consoleErrors.length, 1);
-    assert.equal(elements.get("status").textContent, "Disconnected");
-    assert.equal(elements.get("dot").classList.contains("connected"), false);
+    advanceTimersBy(499);
+    assert.equal(socketInstances.length, 1);
+    advanceTimersBy(1);
+    assert.equal(socketInstances.length, 2);
 
-    // Pending requests were cleared on send failure, so req-2 is ignored
-    windowObj.onmessage({
-      source: parentObj,
-      data: {
-        pluginMessage: {
-          type: "mcp-result",
-          requestId: "req-2",
-          payload: { ok: true },
-        },
-      },
-    });
-    assert.equal(sendAttempts, 1);
+    const second = socketInstances[1];
+    failAuth(second);
+    assert.equal(second.closed, true);
+    advanceTimersBy(999);
+    assert.equal(socketInstances.length, 2);
+    advanceTimersBy(1);
+    assert.equal(socketInstances.length, 3);
+
+    const replacement = socketInstances[2];
+    replacement.readyState = 1;
+    replacement.dispatch("open");
+    assert.deepEqual(JSON.parse(replacement.sent[0]), { type: "auth", token: "test-token" });
+    replacement.dispatch("message", { data: '{"type":"auth_ok"}' });
+    assert.equal(elements.get("status").textContent, "Connected");
   });
 
   it("forwards mcp-command to main and relays mcp-result and mcp-error back over WebSocket", () => {
