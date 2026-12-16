@@ -355,6 +355,20 @@
     reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
     setConnectionState("connected");
   }
+  function reconnectAfterSendFailure(failedSocket) {
+    if (socket !== failedSocket) {
+      return;
+    }
+    socket = void 0;
+    clearConnectionTimers();
+    pendingRequests.clear();
+    try {
+      failedSocket.close();
+    } catch (error) {
+      console.error("Failed to close WebSocket after send failure:", error);
+    }
+    scheduleReconnect();
+  }
   function sendAuthMessage(targetSocket) {
     if (currentToken.length === 0) {
       return true;
@@ -369,10 +383,7 @@
       return true;
     } catch (error) {
       console.error("Failed to send WebSocket auth message:", error);
-      clearConnectionTimers();
-      pendingRequests.clear();
-      setConnectionState("disconnected");
-      targetSocket.close();
+      reconnectAfterSendFailure(targetSocket);
       return false;
     }
   }
@@ -502,11 +513,12 @@
       return;
     }
     pendingRequests.delete(message.requestId);
-    if ((socket == null ? void 0 : socket.readyState) !== WebSocket.OPEN) {
+    const responseSocket = socket;
+    if ((responseSocket == null ? void 0 : responseSocket.readyState) !== WebSocket.OPEN) {
       return;
     }
     try {
-      socket.send(
+      responseSocket.send(
         JSON.stringify({
           id: message.requestId,
           type: message.type === "mcp-error" ? "error" : "result",
@@ -516,9 +528,7 @@
       );
     } catch (error) {
       console.error("Failed to send WebSocket response:", error);
-      clearConnectionTimers();
-      pendingRequests.clear();
-      setConnectionState("disconnected");
+      reconnectAfterSendFailure(responseSocket);
     }
   };
   toggleTokenButton.addEventListener("click", () => {
