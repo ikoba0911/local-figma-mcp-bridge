@@ -58,8 +58,8 @@ Figma からローカル MCP サーバへ送信される可能性があるデー
 - このブリッジはローカル開発用です。`FIGMA_BRIDGE_HOST` や `8787` ポートを public network に公開しないでください。
 - このブリッジに接続した MCP client は、選択中の Figma ノードメタデータや書き出しデータを要求できるものとして扱ってください。
 - このプロジェクトは write tool を提供しません。現在の選択範囲の確認と書き出しのみを目的としています。
-- MCP サーバはブラウザの `Origin` ヘッダを拒否し（Figma Plugin UI iframe が送る `Origin` なしまたは `Origin: null` のみ許可）、`FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1` が設定されていない限り非ループバックの `FIGMA_BRIDGE_HOST` を拒否します。
-- MCP サーバ側で `FIGMA_BRIDGE_TOKEN` を設定し、Figma Plugin UI の `Bridge token` 欄に同じトークンを入力しない限り、WebSocket client は認証されません。信頼できるマシン上でのみ実行し、host は `localhost` に固定してください。
+- MCP サーバは Web の `Origin` ヘッダを拒否し（Figma Plugin UI iframe が送る `Origin` なし、または `Origin: null` のみ許可）、`FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1` が設定されていない限り非ループバックの `FIGMA_BRIDGE_HOST` を拒否します。ただし、任意の Web ページ上の sandboxed iframe（例: `<iframe sandbox="allow-scripts">`）も `Origin: null` を送信できるため、トークン未設定時は `Origin` 検証だけでは同一マシン上のブラウザから `ws://localhost:8787` へ接続され、既存の Plugin 接続の上書きや偽装レスポンスの注入を受けるリスクを防げません。
+- MCP サーバ側で `FIGMA_BRIDGE_TOKEN` を設定し、Figma Plugin UI の `Bridge token` 欄に同じトークンを入力しない限り、WebSocket client は認証されません。同一マシン上で Web ブラウザを使う場合は `localhost` であっても `FIGMA_BRIDGE_TOKEN` の設定を強く推奨します。あわせて、信頼できるマシン上でのみ実行し、host は `localhost` に固定してください。
 - 実際の Figma 書き出しアセット、`.env` ファイル、access token、ログ、生成された scratch output を commit しないでください。
 
 ## 前提条件
@@ -122,15 +122,16 @@ MCP サーバ側の任意の環境変数:
 - `FIGMA_BRIDGE_TOKEN`: 任意の共有トークン。設定すると WebSocket 接続直後に `{"type":"auth","token":"<value>"}` メッセージによる認証が必須になります（Figma Plugin UI の `Bridge token` 欄に同じトークンを入力して使います。`figma.clientStorage` にローカル保存されます）。`?token=<value>` クエリパラメータによる認証は非推奨となり、後方互換性のために一時的に残しています（使用時は `stderr` に非推奨警告を出力します）。
 - `FIGMA_BRIDGE_ALLOW_NON_LOOPBACK`: `1` を設定すると `FIGMA_BRIDGE_HOST` への非ループバックアドレスのバインドを許可します（`stderr` に警告を出力します）。
 
-> **重要:** Figma Plugin は現在 `packages/figma-plugin/src/ui.ts` で接続先が `ws://localhost:8787` にハードコードされており、`packages/figma-plugin/src/manifest.json` でも `http://localhost:8787` と `ws://localhost:8787` のみ許可しています。MCP サーバ側だけで `FIGMA_BRIDGE_HOST` や `FIGMA_BRIDGE_PORT` を変更しても、Plugin は `Disconnected` のまま接続できません。
+> **重要:** Figma Plugin は現在 `packages/figma-plugin/src/ui.ts` で接続先が `ws://localhost:8787` にハードコードされており、`packages/figma-plugin/src/manifest.json` でも `http://localhost:8787` と `ws://localhost:8787` のみ許可しています。さらに `packages/figma-plugin/src/ui.html` の `connect-src` もループバックホスト（`ws://localhost:*`、`ws://127.0.0.1:*`、`ws://[::1]:*`）のみ許可しています。MCP サーバ側だけで `FIGMA_BRIDGE_HOST` や `FIGMA_BRIDGE_PORT` を変更しても、Plugin は `Disconnected` のまま接続できません。
 
 ホストやポートを変更する場合は、以下の手順を行ってください。
 
 1. `packages/figma-plugin/src/ui.ts` の `bridgeUrl` を `ws://<host>:<port>` に合わせて更新する
 2. `packages/figma-plugin/src/manifest.json` の `networkAccess.devAllowedDomains` に `http://<host>:<port>` と `ws://<host>:<port>` を設定する
-3. `npm run build:figma`（または `npm run build`）で Plugin を再ビルドする
-4. Figma Desktop で Plugin を再起動する（manifest のネットワーク許可を変更した場合は `packages/figma-plugin/dist/manifest.json` を再インポートしてください）
-5. MCP client の設定（または `npm run dev:mcp` 実行時の環境変数）で、同じ `FIGMA_BRIDGE_HOST` / `FIGMA_BRIDGE_PORT` を指定する
+3. `localhost`、`127.0.0.1`、`[::1]` 以外のホストを使う場合は、`packages/figma-plugin/src/ui.html` の Content Security Policy `<meta>` タグにある `connect-src` ディレクティブにもカスタムホストを許可するよう更新する（デフォルトでは `ws://localhost:*`、`ws://127.0.0.1:*`、`ws://[::1]:*` のみ許可されています）
+4. `npm run build:figma`（または `npm run build`）で Plugin を再ビルドする
+5. Figma Desktop で Plugin を再起動する（manifest のネットワーク許可を変更した場合は `packages/figma-plugin/dist/manifest.json` を再インポートしてください）
+6. MCP client の設定（または `npm run dev:mcp` 実行時の環境変数）で、同じ `FIGMA_BRIDGE_HOST` / `FIGMA_BRIDGE_PORT` を指定する
 
 ## MCP Tools
 

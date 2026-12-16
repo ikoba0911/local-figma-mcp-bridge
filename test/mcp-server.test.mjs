@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import net from "node:net";
 import { dirname, join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -144,6 +145,7 @@ function spawnServerProcess(envOverrides = {}) {
         ...envOverrides,
       },
       stdio: ["pipe", "pipe", "pipe"],
+      timeout: 5000,
     });
 
     let stdout = "";
@@ -158,7 +160,7 @@ function spawnServerProcess(envOverrides = {}) {
       stderr += chunk;
     });
 
-    child.once("exit", (code, signal) => {
+    child.once("close", (code, signal) => {
       resolve({ code, signal, stdout, stderr });
     });
   });
@@ -435,6 +437,38 @@ describe("MCP server WebSocket bridge integration", () => {
     assert.equal(status.connected, true);
   });
 
+  it("terminates a superseded peer that ignores the close handshake", async () => {
+    const server = await startServer();
+    const silent = await connectSilentWebSocket(server.port);
+    try {
+      const closed = once(silent, "close", { signal: AbortSignal.timeout(3000) });
+      await Promise.all([closed, server.connectPlugin()]);
+    } finally {
+      silent.destroy();
+    }
+  });
+
+  it("serves the replacement when the old peer sends a late result", async () => {
+    const server = await startServer();
+    const old = await server.connectPlugin();
+    old.pause();
+    try {
+      const active = await server.connectPlugin();
+      const command = once(active, "message");
+      const response = server.callTool("figma_file_info");
+      const [raw] = await command;
+      const { id } = JSON.parse(raw.toString());
+      old.send(JSON.stringify({ id, type: "result", payload: { fileName: "Old" } }));
+      const closed = once(old, "close", { signal: AbortSignal.timeout(3000) });
+      old.resume();
+      await closed;
+      active.send(JSON.stringify({ id, type: "result", payload: { fileName: "Active" } }));
+      assert.deepEqual(parseToolJson(await response), { fileName: "Active" });
+    } finally {
+      old.resume();
+    }
+  });
+
   it("rejects in-flight requests with close details when the plugin disconnects mid-flight", async () => {
     const server = await startServer();
     const plugin = await server.connectPlugin();
@@ -542,6 +576,49 @@ describe("MCP server WebSocket bridge integration", () => {
     const response = await server.callTool("figma_export_selection", {});
     assert.equal(response.result?.isError, true);
     assert.match(response.result.content[0].text, /Select at least one node/);
+  });
+
+  it("ignores binary plugin responses and accepts the subsequent text response", async () => {
+    const server = await startServer();
+    const plugin = await server.connectPlugin();
+
+    plugin.once("message", (raw) => {
+      const { id } = JSON.parse(raw.toString());
+      plugin.send(JSON.stringify({ id, type: "result", payload: "binary" }), { binary: true });
+      plugin.send(JSON.stringify({ id, type: "result", payload: "text" }));
+    });
+
+    const response = await server.callTool("figma_get_selection", {});
+    assert.deepEqual(response.result?.content, [{ type: "text", text: "text" }]);
+  });
+
+  it("returns valid MCP text when the plugin omits the result payload", async () => {
+    const server = await startServer();
+    const plugin = await server.connectPlugin();
+
+    plugin.once("message", (raw) => {
+      const { id } = JSON.parse(raw.toString());
+      plugin.send(JSON.stringify({ id, type: "result" }));
+    });
+
+    const response = await server.callTool("figma_get_selection", {});
+    assert.deepEqual(response.result?.content, [{ type: "text", text: "null" }]);
+  });
+
+  it("uses the fallback for missing, empty, or non-string plugin errors", async () => {
+    const server = await startServer();
+    const plugin = await server.connectPlugin();
+
+    for (const error of [undefined, "", 123, { detail: "unexpected object" }]) {
+      plugin.once("message", (raw) => {
+        const { id } = JSON.parse(raw.toString());
+        plugin.send(JSON.stringify({ id, type: "error", error }));
+      });
+
+      const response = await server.callTool("figma_get_selection", {});
+      assert.equal(response.result?.isError, true);
+      assert.equal(response.result.content[0].text, "Figma plugin returned an error.");
+    }
   });
 
   it("rejects invalid tool arguments via schema validation", async () => {
@@ -748,6 +825,34 @@ describe("MCP server WebSocket security guards", () => {
     validSocket.close();
   });
 
+  it("terminates a rejected peer that ignores the close handshake and keeps serving the plugin", async () => {
+    const token = "test-bridge-token";
+    const server = await startServer({
+      FIGMA_BRIDGE_TOKEN: token,
+      FIGMA_BRIDGE_AUTH_TIMEOUT_MS: "200",
+    });
+    const active = await server.connectPlugin();
+    const authenticated = once(active, "message");
+    active.send(JSON.stringify({ type: "auth", token }));
+    const [reply] = await authenticated;
+    assert.deepEqual(JSON.parse(reply.toString()), { type: "auth_ok" });
+
+    const silent = await connectSilentWebSocket(server.port);
+    try {
+      await once(silent, "close", { signal: AbortSignal.timeout(3000) });
+      assert.match(server.stderr, /authentication timed out/i);
+      active.once("message", (raw) => {
+        const { id } = JSON.parse(raw.toString());
+        active.send(JSON.stringify({ id, type: "result", payload: { fileName: "Still active" } }));
+      });
+      assert.deepEqual(parseToolJson(await server.callTool("figma_file_info")), {
+        fileName: "Still active",
+      });
+    } finally {
+      silent.destroy();
+    }
+  });
+
   it("rejects oversized pre-auth frames without disrupting an active authenticated plugin", async () => {
     const token = "super-secret-bridge-token-123";
     const server = await startServer({ FIGMA_BRIDGE_TOKEN: token });
@@ -917,6 +1022,28 @@ describe("MCP server WebSocket security guards", () => {
     validSocket.close();
   });
 
+  it("fails fast when the WebSocket bridge port is already in use", async (t) => {
+    const listener = net.createServer();
+    t.after(() => new Promise((resolve) => listener.close(resolve)));
+    listener.listen(0, "127.0.0.1");
+    await once(listener, "listening");
+    const { port } = listener.address();
+    const token = "occupied-port-test-token";
+
+    const result = await spawnServerProcess({
+      FIGMA_BRIDGE_HOST: "127.0.0.1",
+      FIGMA_BRIDGE_PORT: String(port),
+      FIGMA_BRIDGE_TOKEN: token,
+    });
+
+    assert.equal(result.code, 1);
+    assert.equal(result.signal, null);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /WebSocket.*EADDRINUSE/);
+    assert.ok(result.stderr.includes(`127.0.0.1:${port}`));
+    assert.ok(!result.stderr.includes(token));
+  });
+
   it("fails fast when FIGMA_BRIDGE_TOKEN is set to an empty string", async () => {
     const port = await getFreePort();
     const result = await spawnServerProcess({
@@ -927,6 +1054,60 @@ describe("MCP server WebSocket security guards", () => {
 
     assert.notEqual(result.code, 0);
     assert.match(result.stderr, /FIGMA_BRIDGE_TOKEN/i);
+  });
+
+  const tokenMarker = "test-bridge-token-marker";
+  for (const [caseName, token] of [
+    ["whitespace only", " \t\n"],
+    ["leading whitespace", ` ${tokenMarker}`],
+    ["trailing whitespace", `${tokenMarker}\n`],
+  ]) {
+    it(`fails fast when FIGMA_BRIDGE_TOKEN has ${caseName}`, async () => {
+      const port = await getFreePort();
+      const result = await spawnServerProcess({
+        FIGMA_BRIDGE_HOST: "127.0.0.1",
+        FIGMA_BRIDGE_PORT: String(port),
+        FIGMA_BRIDGE_TOKEN: token,
+      });
+
+      assert.equal(result.code, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /FIGMA_BRIDGE_TOKEN.*whitespace/);
+      assert.ok(!result.stderr.includes(token));
+      assert.ok(!result.stderr.includes(tokenMarker));
+    });
+  }
+
+  for (const [caseName, suffix] of [
+    ["multibyte characters", "界".repeat(1400)],
+    ["JSON escapes", '"'.repeat(2100)],
+  ]) {
+    it(`fails fast when FIGMA_BRIDGE_TOKEN exceeds the auth limit with ${caseName}`, async () => {
+      const token = tokenMarker + suffix;
+      const result = await spawnServerProcess({
+        FIGMA_BRIDGE_HOST: "127.0.0.1",
+        FIGMA_BRIDGE_PORT: String(await getFreePort()),
+        FIGMA_BRIDGE_TOKEN: token,
+      });
+
+      assert.equal(result.code, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /FIGMA_BRIDGE_TOKEN.*auth message.*4096 bytes/);
+      assert.ok(!result.stderr.includes(tokenMarker));
+    });
+  }
+
+  it("authenticates with a serialized token at the pre-auth byte limit", async () => {
+    const emptyAuth = JSON.stringify({ type: "auth", token: "" });
+    const token = "x".repeat(4096 - Buffer.byteLength(emptyAuth, "utf8"));
+    const server = await startServer({ FIGMA_BRIDGE_TOKEN: token });
+    const socket = await server.connectPlugin();
+    const authOk = new Promise((resolve) => {
+      socket.once("message", (raw) => resolve(JSON.parse(raw.toString())));
+    });
+
+    socket.send(JSON.stringify({ type: "auth", token }));
+    assert.deepEqual(await authOk, { type: "auth_ok" });
   });
 
   it("refuses non-loopback FIGMA_BRIDGE_HOST by default and warns when opted in", async () => {
@@ -1011,6 +1192,20 @@ describe("MCP server WebSocket security guards", () => {
     assert.notEqual(invalidAuthTimeout.code, 0);
     assert.match(invalidAuthTimeout.stderr, /FIGMA_BRIDGE_AUTH_TIMEOUT_MS/);
   });
+
+  for (const envName of ["FIGMA_BRIDGE_HEARTBEAT_INTERVAL_MS", "FIGMA_BRIDGE_AUTH_TIMEOUT_MS"]) {
+    it(`fails fast with clean stdout when ${envName} exceeds the Node.js timer limit`, async () => {
+      const result = await spawnServerProcess({
+        FIGMA_BRIDGE_HOST: "127.0.0.1",
+        FIGMA_BRIDGE_PORT: String(await getFreePort()),
+        [envName]: "2147483648",
+      });
+
+      assert.equal(result.code, 1);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, new RegExp(`Invalid ${envName} "2147483648".*2147483647`));
+    });
+  }
 
   it("fails fast with clean stdout when FIGMA_BRIDGE_PORT is invalid", async () => {
     for (const invalidPort of ["abc", "0", "65536", "-1", ""]) {

@@ -1,4 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { once } from "node:events";
 import type { IncomingMessage } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -11,13 +12,6 @@ interface BridgeRequest {
   type: "command";
   command: string;
   payload?: unknown;
-}
-
-interface BridgeResponse {
-  id: string;
-  type: "result" | "error";
-  payload?: unknown;
-  error?: string;
 }
 
 interface PendingRequest {
@@ -35,6 +29,7 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const MIN_HEARTBEAT_INTERVAL_MS = 1;
 const DEFAULT_AUTH_TIMEOUT_MS = 5_000;
 const MIN_AUTH_TIMEOUT_MS = 1;
+const MAX_NODE_TIMER_DELAY_MS = 2_147_483_647;
 // 16 MiB allows large base64-encoded SVG/PNG exports while bounding memory usage.
 const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
 // 4 KiB is ample for an initial auth message while bounding pre-auth memory and CPU.
@@ -44,6 +39,8 @@ const MAX_PENDING_UNAUTH_CONNECTIONS = 4;
 const WS_CLOSE_NORMAL = 1000;
 const WS_CLOSE_POLICY_VIOLATION = 1008;
 const WS_CLOSE_MESSAGE_TOO_BIG = 1009;
+const WS_CLOSE_TRY_AGAIN_LATER = 1013;
+const SOCKET_CLOSE_TIMEOUT_MS = 500;
 const DEFAULT_BRIDGE_HOST = "localhost";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const TOKEN_QUERY_PARAM = "token";
@@ -118,16 +115,15 @@ function parsePositiveIntEnv(
   }
 
   const trimmed = rawValue.trim();
-  if (!/^\d+$/.test(trimmed)) {
-    throw new Error(
-      `Invalid ${envName} "${rawValue}": expected a positive integer in milliseconds.`,
-    );
-  }
-
   const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed) || parsed < minValue) {
+  if (
+    !/^\d+$/.test(trimmed) ||
+    !Number.isSafeInteger(parsed) ||
+    parsed < minValue ||
+    parsed > MAX_NODE_TIMER_DELAY_MS
+  ) {
     throw new Error(
-      `Invalid ${envName} "${rawValue}": expected a positive integer in milliseconds.`,
+      `Invalid ${envName} "${rawValue}": expected an integer between ${String(minValue)} and ${String(MAX_NODE_TIMER_DELAY_MS)} milliseconds.`,
     );
   }
 
@@ -211,6 +207,19 @@ function resolveBridgeToken(rawToken: string | undefined): string | undefined {
     throw new Error("FIGMA_BRIDGE_TOKEN is set but empty. Unset it or provide a non-empty token.");
   }
 
+  if (rawToken.trim() !== rawToken) {
+    throw new Error(
+      "FIGMA_BRIDGE_TOKEN must contain a non-whitespace character and have no leading or trailing whitespace.",
+    );
+  }
+
+  const authMessage = JSON.stringify({ type: "auth", token: rawToken });
+  if (Buffer.byteLength(authMessage, "utf8") > MAX_PRE_AUTH_MESSAGE_BYTES) {
+    throw new Error(
+      `FIGMA_BRIDGE_TOKEN produces an auth message larger than ${String(MAX_PRE_AUTH_MESSAGE_BYTES)} bytes. Use a shorter token.`,
+    );
+  }
+
   return rawToken;
 }
 
@@ -249,7 +258,7 @@ function terminatePluginSocket(socket: WebSocket, reason: string): void {
     pluginSocket = undefined;
   }
   rejectPendingRequests(reason, socket);
-  if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+  if (socket.readyState !== WebSocket.CLOSED) {
     socket.terminate();
   }
 }
@@ -263,19 +272,6 @@ function rejectPendingRequests(reason: string, targetSocket?: WebSocket): void {
     clearTimeout(entry.timeout);
     pending.delete(id);
     entry.reject(new Error(reason));
-  }
-}
-
-function closeSupersededSocket(socket: WebSocket): void {
-  try {
-    if (socket.readyState === WebSocket.OPEN) {
-      socket.close(WS_CLOSE_NORMAL, "Replaced by a newer plugin connection");
-    } else if (socket.readyState === WebSocket.CONNECTING) {
-      socket.terminate();
-    }
-  } catch (error) {
-    logError(`Failed to close superseded plugin socket cleanly: ${formatError(error)}`);
-    socket.terminate();
   }
 }
 
@@ -348,31 +344,26 @@ const wss = new WebSocketServer({
   verifyClient,
 });
 
-wss.on("error", (error) => {
-  const code = (error as NodeJS.ErrnoException).code;
-  if (code === "EADDRINUSE") {
-    logError(
-      `WebSocket bridge port ${String(port)} on ${host} is already in use (EADDRINUSE). Set FIGMA_BRIDGE_PORT to an available port.`,
-    );
-    return;
-  }
-
-  logError(`WebSocket server error on ${host}:${String(port)}: ${formatError(error)}`);
-});
-
-function closeRejectedSocket(
+function closeSocketWithTimeout(
   socket: WebSocket,
   reason: string,
   code = WS_CLOSE_POLICY_VIOLATION,
 ): void {
   try {
     if (socket.readyState === WebSocket.OPEN) {
+      const timer = setTimeout(() => {
+        socket.terminate();
+      }, SOCKET_CLOSE_TIMEOUT_MS);
+      timer.unref();
+      socket.once("close", () => {
+        clearTimeout(timer);
+      });
       socket.close(code, reason);
     } else if (socket.readyState === WebSocket.CONNECTING) {
       socket.terminate();
     }
   } catch (error) {
-    logError(`Failed to close rejected WebSocket cleanly: ${formatError(error)}`);
+    logError(`Failed to close WebSocket cleanly: ${formatError(error)}`);
     socket.terminate();
   }
 }
@@ -438,7 +429,11 @@ function activatePluginSocket(
       "Figma plugin connection was replaced by a new connection.",
       previousSocket,
     );
-    closeSupersededSocket(previousSocket);
+    closeSocketWithTimeout(
+      previousSocket,
+      "Replaced by a newer plugin connection",
+      WS_CLOSE_NORMAL,
+    );
   }
 
   startHeartbeat(socket, getIsAlive, resetIsAlive);
@@ -454,13 +449,13 @@ function parsePreAuthMessage(
     logError(
       `Rejected WebSocket connection: pre-auth frame size ${String(byteLength)} bytes exceeds ${String(MAX_PRE_AUTH_MESSAGE_BYTES)} byte limit.`,
     );
-    closeRejectedSocket(socket, "Auth message too large", WS_CLOSE_MESSAGE_TOO_BIG);
+    closeSocketWithTimeout(socket, "Auth message too large", WS_CLOSE_MESSAGE_TOO_BIG);
     return undefined;
   }
 
   if (isBinary) {
     logError("Rejected WebSocket connection: expected JSON auth message.");
-    closeRejectedSocket(socket, "Authentication required");
+    closeSocketWithTimeout(socket, "Authentication required");
     return undefined;
   }
 
@@ -469,13 +464,13 @@ function parsePreAuthMessage(
     parsedAuth = JSON.parse(rawDataToString(raw));
   } catch {
     logError("Rejected WebSocket connection: malformed JSON auth message.");
-    closeRejectedSocket(socket, "Malformed auth message");
+    closeSocketWithTimeout(socket, "Malformed auth message");
     return undefined;
   }
 
   if (!parsedAuth || typeof parsedAuth !== "object") {
     logError("Rejected WebSocket connection: invalid auth message payload.");
-    closeRejectedSocket(socket, "Invalid auth message");
+    closeSocketWithTimeout(socket, "Invalid auth message");
     return undefined;
   }
 
@@ -490,7 +485,7 @@ function authenticateSocketMessage(socket: WebSocket, raw: RawData, isBinary: bo
 
   if (authMessage.type !== "auth") {
     logError("Rejected WebSocket connection: expected initial auth message.");
-    closeRejectedSocket(socket, "Authentication required");
+    closeSocketWithTimeout(socket, "Authentication required");
     return false;
   }
 
@@ -500,7 +495,7 @@ function authenticateSocketMessage(socket: WebSocket, raw: RawData, isBinary: bo
     !isTokenMatch(authMessage.token, bridgeToken)
   ) {
     logError("Rejected WebSocket connection with an invalid auth token.");
-    closeRejectedSocket(socket, "Invalid auth token");
+    closeSocketWithTimeout(socket, "Invalid auth token");
     return false;
   }
 
@@ -522,18 +517,30 @@ function parseJsonObject(raw: RawData): Record<string, unknown> | undefined {
   return parsed as Record<string, unknown>;
 }
 
-function handleAuthenticatedMessage(socket: WebSocket, raw: RawData, onActivity: () => void): void {
-  const parsed = parseJsonObject(raw);
-  if (!parsed) {
+function pluginResponseError(error: unknown): Error {
+  const message =
+    typeof error === "string" && error.length > 0 ? error : "Figma plugin returned an error.";
+  return new Error(message);
+}
+
+function handleAuthenticatedMessage(
+  socket: WebSocket,
+  raw: RawData,
+  isBinary: boolean,
+  onActivity: () => void,
+): void {
+  if (socket !== pluginSocket || isBinary) {
+    return;
+  }
+
+  const response = parseJsonObject(raw);
+  if (!response) {
     return;
   }
 
   onActivity();
-  if (pluginSocket === socket) {
-    lastPluginSeenAt = new Date().toISOString();
-  }
+  lastPluginSeenAt = new Date().toISOString();
 
-  const response = parsed as Partial<BridgeResponse>;
   if (
     (response.type !== "result" && response.type !== "error") ||
     typeof response.id !== "string"
@@ -550,7 +557,7 @@ function handleAuthenticatedMessage(socket: WebSocket, raw: RawData, onActivity:
   pending.delete(response.id);
 
   if (response.type === "error") {
-    entry.reject(new Error(response.error ?? "Figma plugin returned an error."));
+    entry.reject(pluginResponseError(response.error));
   } else {
     entry.resolve(response.payload);
   }
@@ -567,7 +574,7 @@ function startAuthTimeout(
     }
     markSettled();
     logError("Rejected WebSocket connection: authentication timed out.");
-    closeRejectedSocket(socket, "Authentication timed out");
+    closeSocketWithTimeout(socket, "Authentication timed out");
   }, authTimeoutMs);
   timer.unref();
   return timer;
@@ -640,7 +647,7 @@ function activateSessionSocket(session: ConnectionSession): void {
 
 function handleSessionMessage(session: ConnectionSession, raw: RawData, isBinary: boolean): void {
   if (session.isAuthenticated) {
-    handleAuthenticatedMessage(session.socket, raw, () => {
+    handleAuthenticatedMessage(session.socket, raw, isBinary, () => {
       session.isAlive = true;
     });
     return;
@@ -662,6 +669,12 @@ function handleSessionMessage(session: ConnectionSession, raw: RawData, isBinary
 }
 
 function handlePluginConnection(socket: WebSocket, request: IncomingMessage): void {
+  socket.on("error", (error) => {
+    const message = formatError(error);
+    logError(`Plugin WebSocket error: ${message}`);
+    terminatePluginSocket(socket, `Figma plugin WebSocket error: ${message}`);
+  });
+
   if (shutdownPromise) {
     socket.terminate();
     return;
@@ -672,7 +685,7 @@ function handlePluginConnection(socket: WebSocket, request: IncomingMessage): vo
     logError(
       `Rejected WebSocket connection: pending authentication limit (${String(MAX_PENDING_UNAUTH_CONNECTIONS)}) reached.`,
     );
-    closeRejectedSocket(socket, "Too many pending auth connections");
+    closeSocketWithTimeout(socket, "Too many pending auth connections", WS_CLOSE_TRY_AGAIN_LATER);
     return;
   }
 
@@ -698,12 +711,6 @@ function handlePluginConnection(socket: WebSocket, request: IncomingMessage): vo
   });
   socket.on("message", (raw, isBinary) => {
     handleSessionMessage(session, raw, isBinary);
-  });
-  socket.on("error", (error) => {
-    settleSessionAuth(session);
-    const message = formatError(error);
-    logError(`Plugin WebSocket error: ${message}`);
-    terminatePluginSocket(socket, `Figma plugin WebSocket error: ${message}`);
   });
   socket.on("close", (code, reason) => {
     settleSessionAuth(session);
@@ -767,7 +774,7 @@ function asText(value: unknown): { content: { type: "text"; text: string }[] } {
     content: [
       {
         type: "text" as const,
-        text: typeof value === "string" ? value : JSON.stringify(value, null, 2),
+        text: typeof value === "string" ? value : JSON.stringify(value, null, 2) || "null",
       },
     ],
   };
@@ -902,6 +909,22 @@ process.once("SIGINT", handleSigint);
 process.once("SIGTERM", handleSigterm);
 process.stdin.once("end", handleStdinClose);
 process.stdin.once("close", handleStdinClose);
+
+try {
+  await once(wss, "listening");
+} catch (error) {
+  const code = (error as NodeJS.ErrnoException).code;
+  const hint = code === "EADDRINUSE" ? " Set FIGMA_BRIDGE_PORT to an available port." : "";
+  logError(
+    `Failed to start WebSocket bridge on ${host}:${String(port)}: ${formatError(error)}.${hint}`,
+  );
+  await shutdown("startup failure");
+  process.exit(1);
+}
+
+wss.on("error", (error) => {
+  logError(`WebSocket server error on ${host}:${String(port)}: ${formatError(error)}`);
+});
 
 try {
   await server.connect(transport);
