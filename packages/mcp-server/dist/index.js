@@ -446,7 +446,6 @@ function clearSessionAuthTimer(session) {
 function settleSessionAuth(session) {
     session.authSettled = true;
     clearSessionAuthTimer(session);
-    pendingAuthSockets.delete(session.socket);
 }
 function beginPendingAuth(session) {
     pendingAuthSockets.add(session.socket);
@@ -477,6 +476,7 @@ function handleSessionMessage(session, raw, isBinary) {
         session.socket.terminate();
         return;
     }
+    pendingAuthSockets.delete(session.socket);
     session.isAuthenticated = true;
     activateSessionSocket(session);
     sendAuthOk(session.socket);
@@ -521,6 +521,7 @@ function handlePluginConnection(socket, request) {
     });
     socket.on("close", (code, reason) => {
         settleSessionAuth(session);
+        pendingAuthSockets.delete(socket);
         handleSocketClose(socket, code, reason);
     });
 }
