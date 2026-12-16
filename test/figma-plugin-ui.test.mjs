@@ -605,6 +605,85 @@ describe("Figma plugin UI bundle behavior", () => {
     assert.equal(elements.get("status").textContent, "Disconnected");
   });
 
+  it("keeps the user's connection when Reconnect beats the startup timeout", () => {
+    const { elements, socketInstances, advanceTimersBy } = createUiHarness({ useFakeTimers: true });
+
+    advanceTimersBy(149);
+    elements.get("reconnect").dispatch("click");
+    assert.equal(socketInstances.length, 1);
+    const socket = socketInstances[0];
+
+    advanceTimersBy(1);
+    assert.equal(socketInstances.length, 1);
+    assert.equal(socket.closed, false);
+    assert.equal(elements.get("status").textContent, "Reconnecting");
+  });
+
+  it("ignores the stored token after the user saves a new token", () => {
+    const { elements, socketInstances, windowObj, parentObj, advanceTimersBy } = createUiHarness({
+      useFakeTimers: true,
+    });
+
+    advanceTimersBy(150);
+    const tokenInput = elements.get("token");
+    tokenInput.value = "user-token";
+    tokenInput.dispatch("change");
+    assert.equal(socketInstances.length, 2);
+    const socket = socketInstances[1];
+
+    windowObj.onmessage({
+      source: parentObj,
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "stale-token" } },
+    });
+
+    assert.equal(tokenInput.value, "user-token");
+    assert.equal(socketInstances.length, 2);
+    assert.equal(socket.closed, false);
+    socket.readyState = 1;
+    socket.dispatch("open");
+    assert.deepEqual(JSON.parse(socket.sent[0]), { type: "auth", token: "user-token" });
+  });
+
+  it("preserves an in-progress token edit when storage responds", () => {
+    const { elements, socketInstances, windowObj, parentObj } = createUiHarness({
+      useFakeTimers: true,
+    });
+    const tokenInput = elements.get("token");
+    tokenInput.value = "draft-token";
+    tokenInput.dispatch("input");
+
+    windowObj.onmessage({
+      source: parentObj,
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "stored-token" } },
+    });
+
+    assert.equal(tokenInput.value, "draft-token");
+    assert.equal(socketInstances.length, 0);
+  });
+
+  it("applies the first stored token after fallback and ignores duplicate responses", () => {
+    const { elements, socketInstances, windowObj, parentObj, advanceTimersBy } = createUiHarness({
+      useFakeTimers: true,
+    });
+    const loadToken = (token) =>
+      windowObj.onmessage({
+        source: parentObj,
+        data: { pluginMessage: { type: "bridge-token-loaded", token } },
+      });
+
+    advanceTimersBy(150);
+    const fallbackSocket = socketInstances[0];
+    loadToken("stored-token");
+    assert.equal(fallbackSocket.closed, true);
+    assert.equal(socketInstances.length, 2);
+    const socket = socketInstances[1];
+
+    loadToken("duplicate-token");
+    assert.equal(elements.get("token").value, "stored-token");
+    assert.equal(socketInstances.length, 2);
+    assert.equal(socket.closed, false);
+  });
+
   it("handles error, close, and exponential backoff reconnect while ignoring stale sockets", () => {
     const { elements, socketInstances, windowObj, parentObj, advanceTimersBy } = createUiHarness({
       useFakeTimers: true,
