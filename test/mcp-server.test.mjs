@@ -902,6 +902,38 @@ describe("MCP server WebSocket security guards", () => {
     activePlugin.close();
   });
 
+  for (const rejectionPath of ["invalid credentials", "authentication timeout"]) {
+    it(`holds slots after ${rejectionPath} until socket teardown completes`, async () => {
+      const server = await startServer({
+        FIGMA_BRIDGE_TOKEN: "test-bridge-token",
+        FIGMA_BRIDGE_AUTH_TIMEOUT_MS: rejectionPath === "authentication timeout" ? "120" : "60000",
+        NODE_OPTIONS: `--require "${join(testDir, "fixtures", "hold-auth-close.cjs")}"`,
+      });
+      const peers = [];
+      for (let i = 0; i < 4; i += 1) peers.push(await server.connectPlugin());
+      if (rejectionPath === "invalid credentials") {
+        for (const peer of peers) peer.send(JSON.stringify({ type: "auth", token: "invalid" }));
+      }
+
+      const signal = AbortSignal.timeout(10000);
+      while (!server.stderr.includes("Four policy closes held")) {
+        signal.throwIfAborted();
+        await wait(5);
+      }
+      const rejection = await expectWebSocketRejection(server.wsUrl);
+      assert.equal(rejection.statusCode, 429);
+
+      await Promise.all(
+        peers.map((peer) => {
+          const closed = once(peer, "close", { signal });
+          peer.terminate();
+          return closed;
+        }),
+      );
+      await server.connectPlugin();
+    });
+  }
+
   it("caps concurrent pending unauthenticated connections and frees slots on close, auth, or timeout", async () => {
     const token = "super-secret-bridge-token-123";
     const server = await startServer({
