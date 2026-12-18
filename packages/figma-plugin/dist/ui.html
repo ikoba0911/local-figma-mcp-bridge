@@ -205,6 +205,7 @@
   var reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
   var currentToken = "";
   var hasInitialConnectionStarted = false;
+  var shouldApplyStoredToken = true;
   var pendingRequests = /* @__PURE__ */ new Map();
   urlEl.textContent = bridgeUrl;
   function isRecord(value) {
@@ -469,7 +470,16 @@
       handleSocketMessage(event.data);
     });
   }
+  function markInitialConnectionStarted() {
+    hasInitialConnectionStarted = true;
+    if (initialConnectTimer !== void 0) {
+      window.clearTimeout(initialConnectTimer);
+      initialConnectTimer = void 0;
+    }
+  }
   function saveAndReconnect(rawToken) {
+    shouldApplyStoredToken = false;
+    markInitialConnectionStarted();
     const nextToken = rawToken.trim();
     const changed = nextToken !== currentToken;
     currentToken = nextToken;
@@ -497,13 +507,13 @@
       return;
     }
     if (message.type === "bridge-token-loaded") {
-      if (initialConnectTimer !== void 0) {
-        window.clearTimeout(initialConnectTimer);
-        initialConnectTimer = void 0;
+      if (!shouldApplyStoredToken) {
+        return;
       }
+      shouldApplyStoredToken = false;
+      markInitialConnectionStarted();
       currentToken = message.token.trim();
       tokenInput.value = currentToken;
-      hasInitialConnectionStarted = true;
       reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
       connect();
       return;
@@ -537,6 +547,9 @@
     toggleTokenButton.textContent = isHidden ? "Hide" : "Show";
     toggleTokenButton.setAttribute("aria-label", isHidden ? "Hide token" : "Show token");
     toggleTokenButton.setAttribute("aria-pressed", isHidden ? "true" : "false");
+  });
+  tokenInput.addEventListener("input", () => {
+    shouldApplyStoredToken = false;
   });
   tokenInput.addEventListener("change", () => {
     saveAndReconnect(tokenInput.value);

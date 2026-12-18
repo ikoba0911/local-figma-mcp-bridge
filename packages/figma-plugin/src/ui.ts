@@ -89,6 +89,7 @@ let backoffResetTimer: number | undefined;
 let reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
 let currentToken = "";
 let hasInitialConnectionStarted = false;
+let shouldApplyStoredToken = true;
 const pendingRequests = new Map<string, BridgeRequest>();
 
 urlEl.textContent = bridgeUrl;
@@ -415,7 +416,18 @@ function connect(initialState: ConnectionState = "disconnected"): void {
   });
 }
 
+function markInitialConnectionStarted(): void {
+  hasInitialConnectionStarted = true;
+  if (initialConnectTimer !== undefined) {
+    window.clearTimeout(initialConnectTimer);
+    initialConnectTimer = undefined;
+  }
+}
+
 function saveAndReconnect(rawToken: string): void {
+  shouldApplyStoredToken = false;
+  markInitialConnectionStarted();
+
   const nextToken = rawToken.trim();
   const changed = nextToken !== currentToken;
   currentToken = nextToken;
@@ -448,14 +460,14 @@ window.onmessage = (event: MessageEvent<unknown>) => {
   }
 
   if (message.type === "bridge-token-loaded") {
-    if (initialConnectTimer !== undefined) {
-      window.clearTimeout(initialConnectTimer);
-      initialConnectTimer = undefined;
+    if (!shouldApplyStoredToken) {
+      return;
     }
 
+    shouldApplyStoredToken = false;
+    markInitialConnectionStarted();
     currentToken = message.token.trim();
     tokenInput.value = currentToken;
-    hasInitialConnectionStarted = true;
     reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
     connect();
     return;
@@ -494,6 +506,10 @@ toggleTokenButton.addEventListener("click", () => {
   toggleTokenButton.textContent = isHidden ? "Hide" : "Show";
   toggleTokenButton.setAttribute("aria-label", isHidden ? "Hide token" : "Show token");
   toggleTokenButton.setAttribute("aria-pressed", isHidden ? "true" : "false");
+});
+
+tokenInput.addEventListener("input", () => {
+  shouldApplyStoredToken = false;
 });
 
 tokenInput.addEventListener("change", () => {
