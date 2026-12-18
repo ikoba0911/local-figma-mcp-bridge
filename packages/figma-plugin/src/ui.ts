@@ -22,9 +22,11 @@ type MainMessage =
 type ServerMessage = BridgeRequest | { type: "auth_ok" };
 
 type ConnectionState =
-  "authenticating" | "auth-error" | "connected" | "disconnected" | "reconnecting";
+  "authenticating" | "auth-error" | "connected" | "disconnected" | "reconnecting" | "replaced";
 
 const bridgeUrl = "ws://localhost:8787";
+const WS_CLOSE_NORMAL = 1000;
+const REPLACEMENT_REASON = "Replaced by a newer plugin connection";
 const WS_CLOSE_POLICY_VIOLATION = 1008;
 const WS_CLOSE_MESSAGE_TOO_BIG = 1009;
 const INITIAL_RECONNECT_DELAY_MS = 500;
@@ -49,6 +51,10 @@ const CONNECTION_UI: Record<ConnectionState, { status: string; hint: string }> =
   disconnected: {
     status: "Disconnected",
     hint: "Waiting for the local MCP server.",
+  },
+  replaced: {
+    status: "Disconnected",
+    hint: "Another plugin window is connected. Click Reconnect to use this window instead.",
   },
   reconnecting: {
     status: "Reconnecting",
@@ -359,6 +365,11 @@ function handleSocketClose(currentSocket: WebSocket, event: CloseEvent): void {
   clearConnectionTimers();
   pendingRequests.clear();
 
+  if (event.code === WS_CLOSE_NORMAL && event.reason === REPLACEMENT_REASON) {
+    setConnectionState("replaced");
+    return;
+  }
+
   if (
     event.code === WS_CLOSE_POLICY_VIOLATION ||
     (event.code === WS_CLOSE_MESSAGE_TOO_BIG && connectionState === "authenticating")
@@ -449,6 +460,22 @@ function saveAndReconnect(rawToken: string): void {
   connect("reconnecting");
 }
 
+function applyStoredToken(token: string): void {
+  if (!shouldApplyStoredToken) {
+    return;
+  }
+
+  shouldApplyStoredToken = false;
+  markInitialConnectionStarted();
+  currentToken = token.trim();
+  tokenInput.value = currentToken;
+  if (connectionState === "replaced") {
+    return;
+  }
+  reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+  connect();
+}
+
 window.onmessage = (event: MessageEvent<unknown>) => {
   if (event.source !== parent) {
     return;
@@ -460,16 +487,7 @@ window.onmessage = (event: MessageEvent<unknown>) => {
   }
 
   if (message.type === "bridge-token-loaded") {
-    if (!shouldApplyStoredToken) {
-      return;
-    }
-
-    shouldApplyStoredToken = false;
-    markInitialConnectionStarted();
-    currentToken = message.token.trim();
-    tokenInput.value = currentToken;
-    reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
-    connect();
+    applyStoredToken(message.token);
     return;
   }
 

@@ -738,6 +738,38 @@ describe("Figma plugin UI bundle behavior", () => {
     assert.equal(elements.get("dot").classList.contains("reconnecting"), false);
   });
 
+  it("waits for manual takeover after replacement, even if the stored token arrives late", () => {
+    const { elements, socketInstances, windowObj, parentObj, advanceTimersBy } = createUiHarness({
+      useFakeTimers: true,
+    });
+    advanceTimersBy(150);
+    const first = socketInstances[0];
+    first.readyState = 1;
+    first.dispatch("open");
+    first.dispatch("close", { code: 1000, reason: "Replaced by a newer plugin connection" });
+    windowObj.onmessage({
+      source: parentObj,
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "saved-token" } },
+    });
+    advanceTimersBy(60_000);
+    assert.equal(socketInstances.length, 1);
+    assert.equal(elements.get("status").textContent, "Disconnected");
+    assert.match(elements.get("hint").textContent, /another plugin window.*Reconnect/i);
+
+    elements.get("reconnect").dispatch("click");
+    assert.equal(socketInstances.length, 2);
+    const second = socketInstances[1];
+    second.readyState = 1;
+    second.dispatch("open");
+    assert.deepEqual(JSON.parse(second.sent[0]), { type: "auth", token: "saved-token" });
+    second.dispatch("message", { data: '{"type":"auth_ok"}' });
+    assert.equal(elements.get("status").textContent, "Connected");
+
+    second.dispatch("close", { code: 1000, reason: "Server restarting" });
+    advanceTimersBy(500);
+    assert.equal(socketInstances.length, 3);
+  });
+
   it("stops auto-reconnect and shows auth hint on close code 1008 without flashing Connected", () => {
     const { elements, postedToMain, socketInstances, windowObj, parentObj, advanceTimersBy } =
       createUiHarness({ useFakeTimers: true });

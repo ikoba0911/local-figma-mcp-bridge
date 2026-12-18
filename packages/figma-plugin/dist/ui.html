@@ -146,6 +146,8 @@
 (() => {
   // src/ui.ts
   var bridgeUrl = "ws://localhost:8787";
+  var WS_CLOSE_NORMAL = 1e3;
+  var REPLACEMENT_REASON = "Replaced by a newer plugin connection";
   var WS_CLOSE_POLICY_VIOLATION = 1008;
   var WS_CLOSE_MESSAGE_TOO_BIG = 1009;
   var INITIAL_RECONNECT_DELAY_MS = 500;
@@ -169,6 +171,10 @@
     disconnected: {
       status: "Disconnected",
       hint: "Waiting for the local MCP server."
+    },
+    replaced: {
+      status: "Disconnected",
+      hint: "Another plugin window is connected. Click Reconnect to use this window instead."
     },
     reconnecting: {
       status: "Reconnecting",
@@ -429,6 +435,10 @@
     socket = void 0;
     clearConnectionTimers();
     pendingRequests.clear();
+    if (event.code === WS_CLOSE_NORMAL && event.reason === REPLACEMENT_REASON) {
+      setConnectionState("replaced");
+      return;
+    }
     if (event.code === WS_CLOSE_POLICY_VIOLATION || event.code === WS_CLOSE_MESSAGE_TOO_BIG && connectionState === "authenticating") {
       clearReconnectTimer();
       setConnectionState("auth-error", formatAuthErrorHint(event.reason));
@@ -498,6 +508,20 @@
     reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
     connect("reconnecting");
   }
+  function applyStoredToken(token) {
+    if (!shouldApplyStoredToken) {
+      return;
+    }
+    shouldApplyStoredToken = false;
+    markInitialConnectionStarted();
+    currentToken = token.trim();
+    tokenInput.value = currentToken;
+    if (connectionState === "replaced") {
+      return;
+    }
+    reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
+    connect();
+  }
   window.onmessage = (event) => {
     if (event.source !== parent) {
       return;
@@ -507,15 +531,7 @@
       return;
     }
     if (message.type === "bridge-token-loaded") {
-      if (!shouldApplyStoredToken) {
-        return;
-      }
-      shouldApplyStoredToken = false;
-      markInitialConnectionStarted();
-      currentToken = message.token.trim();
-      tokenInput.value = currentToken;
-      reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
-      connect();
+      applyStoredToken(message.token);
       return;
     }
     const request = pendingRequests.get(message.requestId);
