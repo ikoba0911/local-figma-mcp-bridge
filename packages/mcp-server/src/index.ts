@@ -190,11 +190,6 @@ function resolveBridgeHost(rawHost: string | undefined, allowNonLoopback: boolea
     );
   }
 
-  logError(
-    `WARNING: FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1 is set and the bridge will listen on "${resolved}". ` +
-      "Other machines on the network may be able to read your Figma data. " +
-      "Set FIGMA_BRIDGE_TOKEN and restrict access with a firewall.",
-  );
   return resolved;
 }
 
@@ -204,7 +199,7 @@ function resolveBridgeToken(rawToken: string | undefined): string | undefined {
   }
 
   if (rawToken.length === 0) {
-    throw new Error("FIGMA_BRIDGE_TOKEN is set but empty. Unset it or provide a non-empty token.");
+    throw new Error("FIGMA_BRIDGE_TOKEN is set but empty. Provide a non-empty token.");
   }
 
   if (rawToken.trim() !== rawToken) {
@@ -231,6 +226,18 @@ try {
     process.env.FIGMA_BRIDGE_ALLOW_NON_LOOPBACK === "1",
   );
   bridgeToken = resolveBridgeToken(process.env.FIGMA_BRIDGE_TOKEN);
+  if (!isLoopbackHost(host)) {
+    if (bridgeToken === undefined) {
+      throw new Error(
+        "Non-loopback binding requires FIGMA_BRIDGE_TOKEN. Set a valid token or use a loopback host.",
+      );
+    }
+
+    logError(
+      `WARNING: FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1 is set and the bridge will listen on "${host}". ` +
+        "Restrict access with a firewall and use transport protection such as TLS.",
+    );
+  }
 } catch (error) {
   logError(formatError(error));
   process.exit(1);
