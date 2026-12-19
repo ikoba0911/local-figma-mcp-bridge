@@ -117,10 +117,10 @@ stdio server をサポートする MCP client であれば、このブリッジ�
 
 MCP サーバ側の任意の環境変数:
 
-- `FIGMA_BRIDGE_HOST`: WebSocket host。デフォルトは `localhost`。非ループバック host（`127.0.0.1`、`::1`、`localhost` 以外）は `FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1` を設定しない限り拒否されます。
+- `FIGMA_BRIDGE_HOST`: WebSocket host. Defaults to `localhost`. Non-loopback hosts (anything other than `127.0.0.1`, `::1`, or `localhost`) require both `FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1` and a valid `FIGMA_BRIDGE_TOKEN` before the server will start.
 - `FIGMA_BRIDGE_PORT`: WebSocket port。デフォルトは `8787`。
-- `FIGMA_BRIDGE_TOKEN`: 任意の共有トークン。設定すると WebSocket 接続直後に `{"type":"auth","token":"<value>"}` メッセージによる認証が必須になります（Figma Plugin UI の `Bridge token` 欄に同じトークンを入力して使います。`figma.clientStorage` にローカル保存されます）。`?token=<value>` クエリパラメータによる認証は非推奨となり、後方互換性のために一時的に残しています（使用時は `stderr` に非推奨警告を出力します）。
-- `FIGMA_BRIDGE_ALLOW_NON_LOOPBACK`: `1` を設定すると `FIGMA_BRIDGE_HOST` への非ループバックアドレスのバインドを許可します（`stderr` に警告を出力します）。
+- `FIGMA_BRIDGE_TOKEN`: Shared token, optional on loopback and required for non-loopback. When set, WebSocket clients must authenticate with an initial `{"type":"auth","token":"<value>"}` message after connecting (enter the same token in the Figma plugin UI's `Bridge token` field, persisted locally via `figma.clientStorage`). Passing `?token=<value>` as a WebSocket query parameter is deprecated and kept temporarily for backward compatibility (logs a deprecation warning on `stderr`).
+- `FIGMA_BRIDGE_ALLOW_NON_LOOPBACK`: Set to `1` to opt into non-loopback binding. Restrict access with a firewall and use transport protection such as TLS.
 
 > **重要:** Figma Plugin は現在 `packages/figma-plugin/src/ui.ts` で接続先が `ws://localhost:8787` にハードコードされており、`packages/figma-plugin/src/manifest.json` でも `http://localhost:8787` と `ws://localhost:8787` のみ許可しています。さらに `packages/figma-plugin/src/ui.html` の `connect-src` もループバックホスト（`ws://localhost:*`、`ws://127.0.0.1:*`、`ws://[::1]:*`）のみ許可しています。MCP サーバ側だけで `FIGMA_BRIDGE_HOST` や `FIGMA_BRIDGE_PORT` を変更しても、Plugin は `Disconnected` のまま接続できません。
 
