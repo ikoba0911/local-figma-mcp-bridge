@@ -73,6 +73,7 @@ function createUiHarness({ useFakeTimers = false } = {}) {
     ["dot", new MockElement("dot")],
     ["url", new MockElement("url")],
     ["hint", new MockElement("hint")],
+    ["token-warning", new MockElement("token-warning")],
     ["token", new MockInputElement("token")],
     ["toggle-token", new MockElement("toggle-token")],
     ["reconnect", new MockElement("reconnect")],
@@ -349,7 +350,7 @@ describe("Figma plugin UI bundle behavior", () => {
     reconnectButton.dispatch("click");
 
     assert.deepEqual(postedToMain[1], {
-      pluginMessage: { type: "save-bridge-token", token: "new-token" },
+      pluginMessage: { type: "save-bridge-token", requestId: 1, token: "new-token" },
     });
     assert.equal(socketInstances.length, 2);
     assert.equal(socketInstances[0].closed, true);
@@ -367,7 +368,7 @@ describe("Figma plugin UI bundle behavior", () => {
     tokenInput.dispatch("change");
 
     assert.deepEqual(postedToMain[2], {
-      pluginMessage: { type: "save-bridge-token", token: "" },
+      pluginMessage: { type: "save-bridge-token", requestId: 2, token: "" },
     });
     assert.equal(socketInstances.length, 3);
     assert.equal(socketInstances[1].closed, true);
@@ -376,6 +377,70 @@ describe("Figma plugin UI bundle behavior", () => {
     socketInstances[2].readyState = 1;
     socketInstances[2].dispatch("open");
     assert.equal(socketInstances[2].sent.length, 0);
+  });
+
+  for (const [operation, token] of [
+    ["save", "new-token"],
+    ["clear", ""],
+  ]) {
+    it(`keeps the ${operation} warning through reconnect and clears it after a successful retry`, () => {
+      const { elements, postedToMain, socketInstances, windowObj, parentObj } = createUiHarness({
+        useFakeTimers: true,
+      });
+      const deliver = (pluginMessage) =>
+        windowObj.onmessage({ source: parentObj, data: { pluginMessage } });
+      deliver({ type: "bridge-token-loaded", token: "previous-token" });
+
+      const reconnect = elements.get("reconnect");
+      const warning = elements.get("token-warning");
+      const warningText = `Could not ${operation} the bridge token. Click Reconnect to retry.`;
+      elements.get("token").value = token;
+      reconnect.dispatch("click");
+      deliver({ type: "bridge-token-persistence-result", requestId: 1, success: false });
+      assert.equal(warning.textContent, warningText);
+
+      const socket = socketInstances[1];
+      socket.readyState = 1;
+      socket.dispatch("open");
+      if (token) {
+        socket.dispatch("message", { data: JSON.stringify({ type: "auth_ok" }) });
+      }
+      assert.equal(elements.get("status").textContent, "Connected");
+      assert.equal(warning.textContent, warningText);
+
+      reconnect.dispatch("click");
+      assert.deepEqual(postedToMain[2], {
+        pluginMessage: { type: "save-bridge-token", requestId: 2, token },
+      });
+      assert.equal(warning.textContent, warningText);
+      deliver({ type: "bridge-token-persistence-result", requestId: 2, success: true });
+      assert.equal(warning.textContent, "");
+      reconnect.dispatch("click");
+      assert.equal(postedToMain.length, 3);
+    });
+  }
+
+  it("ignores persistence results for earlier edits, even before committing a new edit", () => {
+    const { elements, windowObj, parentObj } = createUiHarness({ useFakeTimers: true });
+    const deliver = (pluginMessage) =>
+      windowObj.onmessage({ source: parentObj, data: { pluginMessage } });
+    deliver({ type: "bridge-token-loaded", token: "" });
+    const input = elements.get("token");
+    const warning = elements.get("token-warning");
+    input.value = "first-token";
+    input.dispatch("change");
+
+    input.value = "";
+    input.dispatch("input");
+    deliver({ type: "bridge-token-persistence-result", requestId: 1, success: false });
+    assert.equal(warning.textContent, "");
+    input.dispatch("change");
+    deliver({ type: "bridge-token-persistence-result", requestId: 2, success: false });
+    deliver({ type: "bridge-token-persistence-result", requestId: 1, success: true });
+    assert.equal(
+      warning.textContent,
+      "Could not clear the bridge token. Click Reconnect to retry.",
+    );
   });
 
   for (const failure of ["send", "serialization"]) {
@@ -813,7 +878,7 @@ describe("Figma plugin UI bundle behavior", () => {
     tokenInput.dispatch("change");
 
     assert.deepEqual(postedToMain[1], {
-      pluginMessage: { type: "save-bridge-token", token: "valid-token" },
+      pluginMessage: { type: "save-bridge-token", requestId: 1, token: "valid-token" },
     });
     assert.equal(socketInstances.length, 2);
     assert.equal(elements.get("status").textContent, "Reconnecting");
