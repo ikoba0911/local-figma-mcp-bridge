@@ -14,7 +14,10 @@
   };
   var MAX_SERIALIZED_NODES = 500;
   var MAX_EXPORT_NODES = 20;
+  var MAX_CONCURRENT_SELECTION_EXPORTS = 2;
   var MAX_EXPORT_BASE64_BYTES = 10 * 1024 * 1024;
+  var activeSelectionExports = 0;
+  var waitingSelectionExports = [];
   var BRIDGE_TOKEN_STORAGE_KEY = "bridgeToken";
   figma.showUI(__html__, { width: 320, height: 220, themeColors: true });
   function isCommandMessage(message) {
@@ -170,6 +173,24 @@
     if (format !== "SVG" && format !== "PNG") {
       throw new Error("format must be SVG or PNG.");
     }
+    const selectedNodes = [...selection];
+    if (activeSelectionExports < MAX_CONCURRENT_SELECTION_EXPORTS) {
+      activeSelectionExports += 1;
+    } else {
+      await new Promise((resolve) => waitingSelectionExports.push(resolve));
+    }
+    try {
+      return await exportNodes(selectedNodes, format, scale);
+    } finally {
+      const nextExport = waitingSelectionExports.shift();
+      if (nextExport) {
+        nextExport();
+      } else {
+        activeSelectionExports -= 1;
+      }
+    }
+  }
+  async function exportNodes(selection, format, scale) {
     let totalBase64Bytes = 0;
     const exports = [];
     for (const node of selection) {
