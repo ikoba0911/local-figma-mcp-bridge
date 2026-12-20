@@ -17,6 +17,11 @@ type MainMessage =
   | {
       type: "bridge-token-loaded";
       token: string;
+    }
+  | {
+      type: "bridge-token-persistence-result";
+      requestId: number;
+      success: boolean;
     };
 
 type ServerMessage = BridgeRequest | { type: "auth_ok" };
@@ -82,6 +87,7 @@ const statusEl = requireElement("status");
 const dotEl = requireElement("dot");
 const urlEl = requireElement("url");
 const hintEl = requireElement("hint");
+const tokenWarningEl = requireElement("token-warning");
 const tokenInput = requireInputElement("token");
 const toggleTokenButton = requireElement("toggle-token");
 const reconnectButton = requireElement("reconnect");
@@ -94,6 +100,9 @@ let authConfirmTimer: number | undefined;
 let backoffResetTimer: number | undefined;
 let reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
 let currentToken = "";
+let nextTokenStorageRequestId = 0;
+let pendingTokenStorageRequestId: number | undefined;
+let tokenNeedsPersistence = false;
 let hasInitialConnectionStarted = false;
 let shouldApplyStoredToken = true;
 const pendingRequests = new Map<string, BridgeRequest>();
@@ -158,6 +167,21 @@ function parseMainMessage(data: unknown): MainMessage | null {
       token: typeof pluginMessage.token === "string" ? pluginMessage.token : "",
     };
   }
+  if (
+    pluginMessage.type === "bridge-token-persistence-result" &&
+    typeof pluginMessage.requestId === "number" &&
+    typeof pluginMessage.success === "boolean"
+  ) {
+    return {
+      type: "bridge-token-persistence-result",
+      requestId: pluginMessage.requestId,
+      success: pluginMessage.success,
+    };
+  }
+  return parseMcpResponse(pluginMessage);
+}
+
+function parseMcpResponse(pluginMessage: Record<string, unknown>): MainResponse | null {
   if (pluginMessage.type !== "mcp-result" && pluginMessage.type !== "mcp-error") {
     return null;
   }
@@ -440,15 +464,20 @@ function saveAndReconnect(rawToken: string): void {
   markInitialConnectionStarted();
 
   const nextToken = rawToken.trim();
-  const changed = nextToken !== currentToken;
+  if (nextToken !== currentToken) {
+    tokenNeedsPersistence = true;
+    pendingTokenStorageRequestId = undefined;
+  }
   currentToken = nextToken;
   tokenInput.value = nextToken;
 
-  if (changed) {
+  if (tokenNeedsPersistence && pendingTokenStorageRequestId === undefined) {
+    pendingTokenStorageRequestId = ++nextTokenStorageRequestId;
     parent.postMessage(
       {
         pluginMessage: {
           type: "save-bridge-token",
+          requestId: pendingTokenStorageRequestId,
           token: nextToken,
         },
       },
@@ -476,21 +505,19 @@ function applyStoredToken(token: string): void {
   connect();
 }
 
-window.onmessage = (event: MessageEvent<unknown>) => {
-  if (event.source !== parent) {
+function applyTokenPersistenceResult(requestId: number, success: boolean): void {
+  if (requestId !== pendingTokenStorageRequestId) {
     return;
   }
+  pendingTokenStorageRequestId = undefined;
+  tokenNeedsPersistence = !success;
+  const operation = currentToken ? "save" : "clear";
+  tokenWarningEl.textContent = success
+    ? ""
+    : `Could not ${operation} the bridge token. Click Reconnect to retry.`;
+}
 
-  const message = parseMainMessage(event.data);
-  if (!message) {
-    return;
-  }
-
-  if (message.type === "bridge-token-loaded") {
-    applyStoredToken(message.token);
-    return;
-  }
-
+function forwardMcpResponse(message: MainResponse): void {
   const request = pendingRequests.get(message.requestId);
   if (!request) {
     return;
@@ -516,6 +543,29 @@ window.onmessage = (event: MessageEvent<unknown>) => {
     console.error("Failed to send WebSocket response:", error);
     reconnectAfterSendFailure(responseSocket);
   }
+}
+
+window.onmessage = (event: MessageEvent<unknown>) => {
+  if (event.source !== parent) {
+    return;
+  }
+
+  const message = parseMainMessage(event.data);
+  if (!message) {
+    return;
+  }
+
+  switch (message.type) {
+    case "bridge-token-loaded":
+      applyStoredToken(message.token);
+      break;
+    case "bridge-token-persistence-result":
+      applyTokenPersistenceResult(message.requestId, message.success);
+      break;
+    case "mcp-result":
+    case "mcp-error":
+      forwardMcpResponse(message);
+  }
 };
 
 toggleTokenButton.addEventListener("click", () => {
@@ -528,6 +578,9 @@ toggleTokenButton.addEventListener("click", () => {
 
 tokenInput.addEventListener("input", () => {
   shouldApplyStoredToken = false;
+  if (tokenInput.value.trim() !== currentToken) {
+    pendingTokenStorageRequestId = undefined;
+  }
 });
 
 tokenInput.addEventListener("change", () => {

@@ -48,6 +48,10 @@
         color: var(--figma-color-text-secondary, #59636e);
       }
 
+      #token-warning {
+        color: var(--figma-color-text-danger, #b42318);
+      }
+
       code {
         padding: 2px 4px;
         border-radius: 4px;
@@ -137,6 +141,7 @@
             Show
           </button>
         </div>
+        <div id="token-warning" role="status" aria-atomic="true"></div>
       </div>
       <div id="hint" role="status" aria-atomic="true">Waiting for the local MCP server.</div>
       <button id="reconnect" type="button">Reconnect</button>
