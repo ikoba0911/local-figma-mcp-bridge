@@ -101,7 +101,7 @@ describe("Figma plugin main bundle behavior", () => {
 
     assert.equal(showUICalls.length, 1);
     assert.equal(showUICalls[0].html, "<html><body>Mock UI</body></html>");
-    assert.deepEqual(showUICalls[0].options, { width: 320, height: 220, themeColors: true });
+    assert.deepEqual(showUICalls[0].options, { width: 320, height: 264, themeColors: true });
     assert.equal(typeof figma.ui.onmessage, "function");
 
     await figma.ui.onmessage({ type: "other-event", requestId: "ignored" });
@@ -109,13 +109,21 @@ describe("Figma plugin main bundle behavior", () => {
   });
 
   it("loads, persists, and clears the optional bridge token via clientStorage", async () => {
-    const { figma, storage, sendUiMessageForPost } = createPluginHarness();
+    const { storage, sendUiMessageForPost } = createPluginHarness();
 
     const initial = await sendUiMessageForPost({ type: "load-bridge-token" });
     assert.deepEqual(initial, { type: "bridge-token-loaded", token: "" });
 
-    figma.ui.onmessage({ type: "save-bridge-token", token: "  secret-token-123  " });
-    await new Promise((resolve) => setImmediate(resolve));
+    const saved = await sendUiMessageForPost({
+      type: "save-bridge-token",
+      requestId: 1,
+      token: "  secret-token-123  ",
+    });
+    assert.deepEqual(saved, {
+      type: "bridge-token-persistence-result",
+      requestId: 1,
+      success: true,
+    });
     assert.equal(storage.get("bridgeToken"), "secret-token-123");
 
     const loaded = await sendUiMessageForPost({ type: "load-bridge-token" });
@@ -124,12 +132,74 @@ describe("Figma plugin main bundle behavior", () => {
       token: "secret-token-123",
     });
 
-    figma.ui.onmessage({ type: "save-bridge-token", token: "   " });
-    await new Promise((resolve) => setImmediate(resolve));
+    const deleted = await sendUiMessageForPost({
+      type: "save-bridge-token",
+      requestId: 2,
+      token: "   ",
+    });
+    assert.deepEqual(deleted, {
+      type: "bridge-token-persistence-result",
+      requestId: 2,
+      success: true,
+    });
     assert.equal(storage.has("bridgeToken"), false);
 
     const cleared = await sendUiMessageForPost({ type: "load-bridge-token" });
     assert.deepEqual(cleared, { type: "bridge-token-loaded", token: "" });
+  });
+
+  for (const [operation, method, token] of [
+    ["save", "setAsync", "test-token"],
+    ["clear", "deleteAsync", ""],
+  ]) {
+    it(`reports a rejected ${operation} without exposing details and accepts a retry`, async () => {
+      const { figma, storage, sendUiMessageForPost } = createPluginHarness();
+      storage.set("bridgeToken", "previous-token");
+      const originalMethod = figma.clientStorage[method];
+      figma.clientStorage[method] = async () => {
+        throw new Error("Private storage detail: previous-token");
+      };
+
+      const failed = await sendUiMessageForPost({ type: "save-bridge-token", requestId: 1, token });
+      assert.deepEqual(failed, {
+        type: "bridge-token-persistence-result",
+        requestId: 1,
+        success: false,
+      });
+      assert.equal(storage.get("bridgeToken"), "previous-token");
+
+      figma.clientStorage[method] = originalMethod;
+      const retried = await sendUiMessageForPost({
+        type: "save-bridge-token",
+        requestId: 2,
+        token,
+      });
+      assert.deepEqual(retried, {
+        type: "bridge-token-persistence-result",
+        requestId: 2,
+        success: true,
+      });
+      assert.equal(storage.get("bridgeToken"), token || undefined);
+    });
+  }
+
+  it("applies a clear after a pending save so the newer edit wins in storage", async () => {
+    const { figma, storage, sendUiMessageForPost } = createPluginHarness();
+    const { promise, resolve } = Promise.withResolvers();
+    figma.clientStorage.setAsync = async (key, value) => {
+      await promise;
+      storage.set(key, value);
+    };
+    const save = sendUiMessageForPost({
+      type: "save-bridge-token",
+      requestId: 1,
+      token: "test-token",
+    });
+    figma.ui.onmessage({ type: "save-bridge-token", requestId: 2, token: "" });
+    resolve();
+    assert.equal((await save).requestId, 1);
+    await new Promise((settle) => setImmediate(settle));
+    assert.equal(storage.has("bridgeToken"), false);
   });
 
   it("returns file and current page metadata for fileInfo", async () => {
