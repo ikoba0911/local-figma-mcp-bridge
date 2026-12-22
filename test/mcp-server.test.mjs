@@ -221,21 +221,28 @@ class McpServerHarness {
         ...process.env,
         FIGMA_BRIDGE_HOST: "127.0.0.1",
         FIGMA_BRIDGE_PORT: String(port),
+        FIGMA_BRIDGE_TOKEN: undefined,
         ...envOverrides,
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
 
     const harness = new McpServerHarness(child, port);
-    const initResponse = await harness.request("initialize", {
-      protocolVersion: "2024-11-05",
-      capabilities: {},
-      clientInfo: { name: "baseline-test-client", version: "0.1.0" },
-    });
-    assert.ok(
-      initResponse.result,
-      `Expected initialize result, got: ${JSON.stringify(initResponse)}`,
-    );
+    let initResponse;
+    try {
+      initResponse = await harness.request("initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "baseline-test-client", version: "0.1.0" },
+      });
+      assert.ok(
+        initResponse.result,
+        `Expected initialize result, got: ${JSON.stringify(initResponse)}`,
+      );
+    } catch (error) {
+      await harness.close();
+      throw error;
+    }
     harness.notify("notifications/initialized");
     harness.initResult = initResponse.result;
     return harness;
@@ -1142,23 +1149,67 @@ describe("MCP server WebSocket security guards", () => {
     assert.deepEqual(await authOk, { type: "auth_ok" });
   });
 
-  it("refuses non-loopback FIGMA_BRIDGE_HOST by default and warns when opted in", async () => {
-    const port = await getFreePort();
+  it("refuses non-loopback binding without explicit opt-in, even with a valid token", async () => {
     const refused = await spawnServerProcess({
       FIGMA_BRIDGE_HOST: "0.0.0.0",
-      FIGMA_BRIDGE_PORT: String(port),
+      FIGMA_BRIDGE_PORT: String(await getFreePort()),
+      FIGMA_BRIDGE_ALLOW_NON_LOOPBACK: undefined,
+      FIGMA_BRIDGE_TOKEN: tokenMarker,
     });
 
-    assert.notEqual(refused.code, 0);
+    assert.equal(refused.code, 1);
+    assert.equal(refused.stdout, "");
     assert.match(refused.stderr, /non-loopback/i);
     assert.match(refused.stderr, /FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1/);
+    assert.ok(!refused.stderr.includes(tokenMarker));
+  });
 
+  for (const [caseName, token, diagnostic] of [
+    ["missing", undefined, /Non-loopback binding requires FIGMA_BRIDGE_TOKEN/],
+    ["empty", "", /FIGMA_BRIDGE_TOKEN is set but empty/],
+    ["padded", ` ${tokenMarker}`, /FIGMA_BRIDGE_TOKEN.*whitespace/],
+    ["oversized", tokenMarker.repeat(200), /FIGMA_BRIDGE_TOKEN.*4096 bytes/],
+  ]) {
+    it(`refuses opted-in non-loopback binding with a ${caseName} token`, async (t) => {
+      const listener = net.createServer();
+      t.after(() => new Promise((resolve) => listener.close(resolve)));
+      listener.listen(0, "127.0.0.1");
+      await once(listener, "listening");
+
+      const refused = await spawnServerProcess({
+        FIGMA_BRIDGE_HOST: "0.0.0.0",
+        FIGMA_BRIDGE_PORT: String(listener.address().port),
+        FIGMA_BRIDGE_ALLOW_NON_LOOPBACK: "1",
+        FIGMA_BRIDGE_TOKEN: token,
+      });
+
+      assert.equal(refused.code, 1);
+      assert.equal(refused.stdout, "");
+      assert.match(refused.stderr, diagnostic);
+      assert.doesNotMatch(refused.stderr, /WARNING:|EADDRINUSE/);
+      assert.ok(!refused.stderr.includes(tokenMarker));
+    });
+  }
+
+  it("starts an opted-in non-loopback listener and authenticates with a valid token", async () => {
     const optedIn = await startServer({
       FIGMA_BRIDGE_HOST: "0.0.0.0",
       FIGMA_BRIDGE_ALLOW_NON_LOOPBACK: "1",
+      FIGMA_BRIDGE_TOKEN: tokenMarker,
     });
     assert.match(optedIn.stderr, /WARNING:/);
     assert.match(optedIn.stderr, /FIGMA_BRIDGE_ALLOW_NON_LOOPBACK=1/);
+    assert.ok(!optedIn.stderr.includes(tokenMarker));
+
+    const socket = await optedIn.connectPlugin();
+    const pendingStatus = parseToolJson(await optedIn.callTool("figma_status"));
+    assert.equal(pendingStatus.connected, false);
+    const authenticated = once(socket, "message");
+    socket.send(JSON.stringify({ type: "auth", token: tokenMarker }));
+    const [message] = await authenticated;
+    assert.deepEqual(JSON.parse(message.toString()), { type: "auth_ok" });
+    const status = parseToolJson(await optedIn.callTool("figma_status"));
+    assert.equal(status.connected, true);
   });
 
   it("normalizes FIGMA_BRIDGE_HOST and formats IPv6 ::1 URLs with brackets in figma_status", async () => {
