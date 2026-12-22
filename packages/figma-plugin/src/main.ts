@@ -11,6 +11,7 @@ interface LoadTokenMessage {
 
 interface SaveTokenMessage {
   type: "save-bridge-token";
+  requestId: number;
   token: string;
 }
 
@@ -102,7 +103,9 @@ const MAX_EXPORT_BASE64_BYTES = 10 * 1024 * 1024;
 
 const BRIDGE_TOKEN_STORAGE_KEY = "bridgeToken";
 
-figma.showUI(__html__, { width: 320, height: 220, themeColors: true });
+let tokenStorageQueue = Promise.resolve(true);
+
+figma.showUI(__html__, { width: 320, height: 264, themeColors: true });
 
 function isCommandMessage(message: unknown): message is CommandMessage {
   if (!message || typeof message !== "object") {
@@ -131,7 +134,12 @@ function isSaveTokenMessage(message: unknown): message is SaveTokenMessage {
   }
 
   const candidate = message as Partial<SaveTokenMessage>;
-  return candidate.type === "save-bridge-token" && typeof candidate.token === "string";
+  return (
+    candidate.type === "save-bridge-token" &&
+    typeof candidate.requestId === "number" &&
+    Number.isSafeInteger(candidate.requestId) &&
+    typeof candidate.token === "string"
+  );
 }
 
 async function loadBridgeToken(): Promise<string> {
@@ -153,19 +161,21 @@ async function loadBridgeToken(): Promise<string> {
 
 async function saveBridgeToken(rawToken: string): Promise<void> {
   const token = rawToken.trim();
-  if (token.length === 0) {
-    if (typeof figma.clientStorage.deleteAsync === "function") {
-      await figma.clientStorage.deleteAsync(BRIDGE_TOKEN_STORAGE_KEY);
-      return;
-    }
-    if (typeof figma.clientStorage.setAsync === "function") {
-      await figma.clientStorage.setAsync(BRIDGE_TOKEN_STORAGE_KEY, "");
-    }
+  if (token.length === 0 && typeof figma.clientStorage.deleteAsync === "function") {
+    await figma.clientStorage.deleteAsync(BRIDGE_TOKEN_STORAGE_KEY);
     return;
   }
 
-  if (typeof figma.clientStorage.setAsync === "function") {
-    await figma.clientStorage.setAsync(BRIDGE_TOKEN_STORAGE_KEY, token);
+  // Older hosts can clear the token by writing an empty string
+  await figma.clientStorage.setAsync(BRIDGE_TOKEN_STORAGE_KEY, token);
+}
+
+async function persistBridgeToken(token: string): Promise<boolean> {
+  try {
+    await saveBridgeToken(token);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -180,14 +190,14 @@ async function handleUiMessage(message: unknown): Promise<void> {
   }
 
   if (isSaveTokenMessage(message)) {
-    try {
-      await saveBridgeToken(message.token);
-    } catch (error) {
-      console.error(
-        "Failed to save bridge token:",
-        error instanceof Error ? error.message : String(error),
-      );
-    }
+    // Apply edits in order so an older write cannot replace the latest stored token
+    tokenStorageQueue = tokenStorageQueue.then(() => persistBridgeToken(message.token));
+    const success = await tokenStorageQueue;
+    figma.ui.postMessage({
+      type: "bridge-token-persistence-result",
+      requestId: message.requestId,
+      success,
+    });
     return;
   }
 
