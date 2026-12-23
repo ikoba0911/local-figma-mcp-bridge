@@ -612,9 +612,6 @@
       pendingTokenStorageRequestId = void 0;
     }
   });
-  tokenInput.addEventListener("change", () => {
-    saveAndReconnect(tokenInput.value);
-  });
   tokenInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       event.preventDefault();

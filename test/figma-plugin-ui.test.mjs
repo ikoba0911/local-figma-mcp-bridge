@@ -326,7 +326,7 @@ describe("Figma plugin UI bundle behavior", () => {
     assert.equal(elements.get("dot").classList.contains("reconnecting"), false);
   });
 
-  it("saves updated token and reconnects cleanly when token changes or is cleared", () => {
+  it("saves updated token and reconnects cleanly on Reconnect or Enter", () => {
     const { elements, postedToMain, socketInstances, windowObj, parentObj } = createUiHarness();
 
     windowObj.onmessage({
@@ -336,22 +336,15 @@ describe("Figma plugin UI bundle behavior", () => {
 
     const tokenInput = elements.get("token");
     const reconnectButton = elements.get("reconnect");
-    const toggleButton = elements.get("toggle-token");
-
-    assert.equal(tokenInput.type, "password");
-    toggleButton.dispatch("click");
-    assert.equal(tokenInput.type, "text");
-    assert.equal(toggleButton.getAttribute("aria-pressed"), "true");
-    toggleButton.dispatch("click");
-    assert.equal(tokenInput.type, "password");
-    assert.equal(toggleButton.getAttribute("aria-pressed"), "false");
-
     tokenInput.value = "  new-token  ";
+    tokenInput.dispatch("input");
+    tokenInput.dispatch("change");
     reconnectButton.dispatch("click");
 
     assert.deepEqual(postedToMain[1], {
       pluginMessage: { type: "save-bridge-token", requestId: 1, token: "new-token" },
     });
+    assert.equal(postedToMain.length, 2);
     assert.equal(socketInstances.length, 2);
     assert.equal(socketInstances[0].closed, true);
     assert.equal(socketInstances[1].url, "ws://localhost:8787");
@@ -365,11 +358,21 @@ describe("Figma plugin UI bundle behavior", () => {
     });
 
     tokenInput.value = "";
+    tokenInput.dispatch("input");
+    let defaultPrevented = false;
+    tokenInput.dispatch("keydown", {
+      key: "Enter",
+      preventDefault() {
+        defaultPrevented = true;
+      },
+    });
+    assert.equal(defaultPrevented, true);
     tokenInput.dispatch("change");
 
     assert.deepEqual(postedToMain[2], {
       pluginMessage: { type: "save-bridge-token", requestId: 2, token: "" },
     });
+    assert.equal(postedToMain.length, 3);
     assert.equal(socketInstances.length, 3);
     assert.equal(socketInstances[1].closed, true);
     assert.equal(socketInstances[2].url, "ws://localhost:8787");
@@ -377,6 +380,39 @@ describe("Figma plugin UI bundle behavior", () => {
     socketInstances[2].readyState = 1;
     socketInstances[2].dispatch("open");
     assert.equal(socketInstances[2].sent.length, 0);
+  });
+
+  it("keeps a draft local when clicking Show and Hide", () => {
+    const { elements, postedToMain, socketInstances, windowObj, parentObj } = createUiHarness();
+
+    windowObj.onmessage({
+      source: parentObj,
+      data: { pluginMessage: { type: "bridge-token-loaded", token: "saved-token" } },
+    });
+
+    const tokenInput = elements.get("token");
+    const toggleButton = elements.get("toggle-token");
+    assert.equal(tokenInput.type, "password");
+
+    tokenInput.value = "draft";
+    tokenInput.dispatch("input");
+    tokenInput.dispatch("change");
+    toggleButton.dispatch("click");
+    assert.equal(tokenInput.type, "text");
+    assert.equal(toggleButton.getAttribute("aria-pressed"), "true");
+    assert.equal(tokenInput.value, "draft");
+
+    tokenInput.value = "edited-draft";
+    tokenInput.dispatch("input");
+    tokenInput.dispatch("change");
+    toggleButton.dispatch("click");
+    assert.equal(tokenInput.type, "password");
+    assert.equal(toggleButton.getAttribute("aria-pressed"), "false");
+    assert.equal(tokenInput.value, "edited-draft");
+
+    assert.equal(postedToMain.length, 1);
+    assert.equal(socketInstances.length, 1);
+    assert.equal(socketInstances[0].closed, false);
   });
 
   for (const [operation, token] of [
@@ -428,13 +464,13 @@ describe("Figma plugin UI bundle behavior", () => {
     const input = elements.get("token");
     const warning = elements.get("token-warning");
     input.value = "first-token";
-    input.dispatch("change");
+    elements.get("reconnect").dispatch("click");
 
     input.value = "";
     input.dispatch("input");
     deliver({ type: "bridge-token-persistence-result", requestId: 1, success: false });
     assert.equal(warning.textContent, "");
-    input.dispatch("change");
+    elements.get("reconnect").dispatch("click");
     deliver({ type: "bridge-token-persistence-result", requestId: 2, success: false });
     deliver({ type: "bridge-token-persistence-result", requestId: 1, success: true });
     assert.equal(
@@ -692,7 +728,7 @@ describe("Figma plugin UI bundle behavior", () => {
     advanceTimersBy(150);
     const tokenInput = elements.get("token");
     tokenInput.value = "user-token";
-    tokenInput.dispatch("change");
+    elements.get("reconnect").dispatch("click");
     assert.equal(socketInstances.length, 2);
     const socket = socketInstances[1];
 
@@ -875,7 +911,7 @@ describe("Figma plugin UI bundle behavior", () => {
     // Updating the token saves it and resumes connecting cleanly.
     const tokenInput = elements.get("token");
     tokenInput.value = "valid-token";
-    tokenInput.dispatch("change");
+    elements.get("reconnect").dispatch("click");
 
     assert.deepEqual(postedToMain[1], {
       pluginMessage: { type: "save-bridge-token", requestId: 1, token: "valid-token" },

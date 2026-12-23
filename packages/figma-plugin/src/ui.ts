@@ -583,10 +583,6 @@ tokenInput.addEventListener("input", () => {
   }
 });
 
-tokenInput.addEventListener("change", () => {
-  saveAndReconnect(tokenInput.value);
-});
-
 tokenInput.addEventListener("keydown", (event: KeyboardEvent) => {
   if (event.key === "Enter") {
     event.preventDefault();
