@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
@@ -415,6 +416,69 @@ describe("Figma plugin main bundle behavior", () => {
       assert.equal(nonStringRes.type, "mcp-error");
       assert.equal(nonStringRes.error, "format must be SVG or PNG.");
     }
+  });
+
+  it("queues selection exports in arrival order and releases slots when renders settle", async () => {
+    const { figma, postedMessages } = createPluginHarness();
+    const started = [];
+    const requestIds = ["first", "second", "third", "fourth"];
+    const renders = requestIds.map((requestId) => {
+      const render = Promise.withResolvers();
+      figma.currentPage.selection = [
+        {
+          id: requestId,
+          name: requestId,
+          exportAsync() {
+            started.push(requestId);
+            return render.promise;
+          },
+        },
+      ];
+      figma.ui.onmessage({ type: "mcp-command", command: "exportSelection", requestId });
+      return render;
+    });
+
+    const bytes = Uint8Array.of(1, 2, 3);
+    await nextTurn();
+    assert.deepEqual(started, requestIds.slice(0, 2));
+    assert.deepEqual(postedMessages, []);
+
+    renders[1].reject("Render failed");
+    await nextTurn();
+    assert.deepEqual(started, requestIds.slice(0, 3));
+    assert.deepEqual(postedMessages, [
+      { type: "mcp-error", requestId: "second", error: "Render failed" },
+    ]);
+
+    renders[2].resolve(bytes);
+    await nextTurn();
+    assert.deepEqual(started, requestIds);
+    assert.equal(postedMessages[1].payload.exports[0].id, "third");
+
+    renders[0].resolve(bytes);
+    renders[3].resolve(bytes);
+    await nextTurn();
+    assert.deepEqual(
+      postedMessages.slice(1).map(({ type, requestId, payload }) => ({
+        type,
+        requestId,
+        nodeId: payload.exports[0].id,
+      })),
+      ["third", "first", "fourth"].map((requestId) => ({
+        type: "mcp-result",
+        requestId,
+        nodeId: requestId,
+      })),
+    );
+
+    figma.ui.onmessage({
+      type: "mcp-command",
+      command: "exportSelection",
+      requestId: "after-queue",
+    });
+    await nextTurn();
+    assert.equal(postedMessages.at(-1).requestId, "after-queue");
+    assert.equal(postedMessages.at(-1).type, "mcp-result");
   });
 
   it("exports multiple selected nodes in exportSelection", async () => {

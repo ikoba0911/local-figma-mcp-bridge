@@ -98,8 +98,12 @@ const SCALE_BOUNDS: NumberValidationOptions = {
 // Cap serialized nodes to prevent main-thread freezes and LLM context/WebSocket flooding.
 const MAX_SERIALIZED_NODES = 500;
 const MAX_EXPORT_NODES = 20;
+const MAX_CONCURRENT_SELECTION_EXPORTS = 2;
 // Keep cumulative base64 output safely below the MCP server's 16 MiB WebSocket maxPayload.
 const MAX_EXPORT_BASE64_BYTES = 10 * 1024 * 1024;
+
+let activeSelectionExports = 0;
+const waitingSelectionExports: (() => void)[] = [];
 
 const BRIDGE_TOKEN_STORAGE_KEY = "bridgeToken";
 
@@ -297,6 +301,31 @@ async function exportSelection(payload: unknown): Promise<{ exports: ExportedNod
     throw new Error("format must be SVG or PNG.");
   }
 
+  const selectedNodes = [...selection];
+  if (activeSelectionExports < MAX_CONCURRENT_SELECTION_EXPORTS) {
+    activeSelectionExports += 1;
+  } else {
+    await new Promise<void>((resolve) => waitingSelectionExports.push(resolve));
+  }
+
+  try {
+    return await exportNodes(selectedNodes, format, scale);
+  } finally {
+    const nextExport = waitingSelectionExports.shift();
+    if (nextExport) {
+      // Transfer the occupied slot directly to the oldest waiting request.
+      nextExport();
+    } else {
+      activeSelectionExports -= 1;
+    }
+  }
+}
+
+async function exportNodes(
+  selection: readonly SceneNode[],
+  format: ExportedNode["format"],
+  scale: number,
+): Promise<{ exports: ExportedNode[] }> {
   let totalBase64Bytes = 0;
   const exports: ExportedNode[] = [];
 
