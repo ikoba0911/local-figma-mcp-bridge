@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "deny": ["Edit(/package-lock.json)"]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/stop-verify.mjs"],
+            "timeout": 60,
+            "statusMessage": "Running format:check, lint, and typecheck..."
+          }
+        ]
+      }
+    ]
+  }
+}
