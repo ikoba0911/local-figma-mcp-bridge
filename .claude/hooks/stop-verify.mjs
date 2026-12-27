@@ -155,13 +155,13 @@ async function main() {
 
   if (failures.length > 0) {
     const summary = failures.map((item) => `npm run ${item.script}`).join(", ");
-    process.stderr.write(
-      `[stop-verify] Verification failed (${summary}). Fix the reported issues before stopping:\n\n`,
-    );
-    for (const item of failures) {
-      process.stderr.write(`--- npm run ${item.script} ---\n${item.output}\n\n`);
-    }
-    process.exit(2);
+    const details = failures
+      .map((item) => `--- npm run ${item.script} ---\n${item.output}`)
+      .join("\n\n");
+    // Blocking is expressed as JSON on stdout with exit 0, because a Stop hook
+    // with empty stdout whose stderr contains "No such file" is not blocked on exit 2
+    const reason = `Verification failed (${summary}). Fix the reported issues before stopping:\n\n${details}`;
+    process.stdout.write(`${JSON.stringify({ decision: "block", reason })}\n`);
   }
 
   process.exit(0);
